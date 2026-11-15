@@ -90,6 +90,36 @@ module core_top (
                     end
                 end
 
+                // R-type：opcode 0110011，funct7/funct3 共同区分运算。
+                // 为什么用 funct7：ADD 与 SUB 的 funct3 都是 000，只能靠
+                // funct7 的 bit30（0=ADD，1=SUB）区分——这是 RISC-V 把
+                // 减法塞进同一 opcode 空间的省编码设计。
+                7'b0110011: begin
+                    wb_en = 1'b1;
+                    wb_rd = instr[11:7];
+                    case ({instr[31:25], instr[14:12]})
+                        {7'b0000000, 3'b000}: wb_data = rs1_v + rs2_v;   // ADD
+                        {7'b0100000, 3'b000}: wb_data = rs1_v - rs2_v;   // SUB
+                        {7'b0000000, 3'b111}: wb_data = rs1_v & rs2_v;   // AND
+                        {7'b0000000, 3'b110}: wb_data = rs1_v | rs2_v;   // OR
+                        {7'b0000000, 3'b100}: wb_data = rs1_v ^ rs2_v;   // XOR
+                        // SLT 必须用 $signed：RV32I 的 SLT 是有符号比较，
+                        // 无符号比较是另一条 SLTU（不在 M0 清单）。若按
+                        // 无符号比，-1 会被当成 0xFFFFFFFF 大于 1，语义就错。
+                        {7'b0000000, 3'b010}: wb_data = ($signed(rs1_v) < $signed(rs2_v)) ? 32'd1 : 32'd0;
+                        default: wb_data = 32'd0;
+                    endcase
+                end
+
+                // LUI（U-type）：opcode 0110111。
+                // 高 20 位立即数搬到 rd[31:12]，低 12 位补零。经典用法是
+                // LUI + ADDI 拼任意 32bit 常数（ADDI 负责低 12 位并符号扩展）。
+                7'b0110111: begin
+                    wb_en   = 1'b1;
+                    wb_rd   = instr[11:7];
+                    wb_data = {instr[31:12], 12'b0};
+                end
+
                 // JAL（J-type）：opcode 1101111。
                 // 链接值 = 当前 pc + 4（返回地址）写 rd；pc = pc + imm。
                 // rd=x0 时链接值被 x0 写守卫丢弃，就是「原地自环」的用法。

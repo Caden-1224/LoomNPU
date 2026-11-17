@@ -143,3 +143,76 @@ async def test_raw_dependency_chain(dut):
     assert read_reg(dut, 1) == 3
     assert read_reg(dut, 2) == 6
     assert read_reg(dut, 3) == 9
+
+@cocotb.test()
+async def test_lw_sw_roundtrip(dut):
+    """LW/SW 往返：x1=42 存到 dmem[4]，再读回 x3；寄存器与数据存储双断言。
+
+    PC=0  ADDI x1,x0,42   -> x1=42
+    PC=4  ADDI x2,x0,16   -> x2=16（字节地址，字索引 4）
+    PC=8  SW   x1,0(x2)   -> dmem[4]=42
+    PC=12 LW   x3,0(x2)   -> x3=42
+    PC=16 JAL  x0,0
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "lwsw.hex")
+    await do_reset(dut)
+    await run_cycles(dut, 5)
+
+    assert read_reg(dut, 3) == 42, f"LW 读回 x3={read_reg(dut, 3)}"
+    assert int(dut.dmem[4].value) == 42, f"dmem[4]={int(dut.dmem[4].value)}"
+
+
+@cocotb.test()
+async def test_lw_sw_multiple_words(dut):
+    """多字往返：索引 0 / 2 / 100 三个字互不串位（lwsw_multi.hex）。
+
+    x1=11 -> dmem[0]，x2=22 -> dmem[100]（字节地址 400），x3=33 -> dmem[2]（字节地址 8）；
+    LW 依次读回 x7=11、x8=22、x9=33。
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "lwsw_multi.hex")
+    await do_reset(dut)
+    await run_cycles(dut, 13)
+
+    assert int(dut.dmem[0].value) == 11
+    assert int(dut.dmem[100].value) == 22
+    assert int(dut.dmem[2].value) == 33
+    assert read_reg(dut, 7) == 11
+    assert read_reg(dut, 8) == 22
+    assert read_reg(dut, 9) == 33
+
+
+@cocotb.test()
+async def test_lw_negative_offset(dut):
+    """负偏移 LW：x3=20，LW x4,-4(x3) 读回 dmem[4]=77，验证符号扩展。
+
+    PC=0  ADDI x1,x0,77
+    PC=4  ADDI x2,x0,16
+    PC=8  SW   x1,0(x2)   -> dmem[4]=77
+    PC=12 ADDI x3,x2,4    -> x3=20
+    PC=16 LW   x4,-4(x3)  -> addr=16 -> dmem[4]=77
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "lwsw_neg.hex")
+    await do_reset(dut)
+    await run_cycles(dut, 6)
+
+    assert read_reg(dut, 4) == 77, f"负偏移 LW 得到 x4={read_reg(dut, 4)}"
+    assert int(dut.dmem[4].value) == 77
+
+
+@cocotb.test()
+async def test_sw_does_not_write_register(dut):
+    """SW 无写回副作用：S-type 的 [11:7] 是 imm[4:0]，不是 rd。
+
+    SW x1,16(x2) 的指令位 [11:7] 恰为非零（10000）。若实现误把它当 rd，
+    x16 会被污染；正确实现下 x16 保持 99，且 dmem[4]=5。
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "sw_nowrite.hex")
+    await do_reset(dut)
+    await run_cycles(dut, 5)
+
+    assert read_reg(dut, 16) == 99, f"SW 误写 x16={read_reg(dut, 16)}"
+    assert int(dut.dmem[4].value) == 5

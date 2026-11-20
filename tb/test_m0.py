@@ -216,3 +216,64 @@ async def test_sw_does_not_write_register(dut):
 
     assert read_reg(dut, 16) == 99, f"SW 误写 x16={read_reg(dut, 16)}"
     assert int(dut.dmem[4].value) == 5
+
+@cocotb.test()
+async def test_beq_taken_and_not_taken(dut):
+    """BEQ 两方向：相等跳 +8 跳过 x3=111；不等顺序执行到 x7=777。
+
+    PC=0  ADDI x1,x0,1
+    PC=4  ADDI x2,x0,1
+    PC=8  BEQ  x1,x2,+8   -> 跳 PC=16，跳过 PC=12
+    PC=12 ADDI x3,x0,111  -> 不执行
+    PC=16 ADDI x4,x0,222
+    PC=20 ADDI x5,x0,5
+    PC=24 ADDI x6,x0,6
+    PC=28 BEQ  x5,x6,+8   -> 不跳，顺序执行 PC=32
+    PC=32 ADDI x7,x0,777
+    PC=36 JAL  x0,0
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "beq.hex")
+    await do_reset(dut)
+    await run_cycles(dut, 10)
+
+    assert read_reg(dut, 3) == 0, "BEQ 相等应跳过 x3=111"
+    assert read_reg(dut, 4) == 222
+    assert read_reg(dut, 7) == 777, "BEQ 不等应顺序执行 x7=777"
+
+
+@cocotb.test()
+async def test_bne_taken_and_not_taken(dut):
+    """BNE 两方向：不等跳 +8 跳过 x3=111；相等顺序执行到 x5=555。"""
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "bne.hex")
+    await do_reset(dut)
+    await run_cycles(dut, 8)
+
+    assert read_reg(dut, 3) == 0, "BNE 不等应跳过 x3=111"
+    assert read_reg(dut, 4) == 222
+    assert read_reg(dut, 5) == 555, "BNE 相等应顺序执行 x5=555"
+
+
+@cocotb.test()
+async def test_jal_link_value(dut):
+    """JAL 链接值 = PC+4：PC=4 的 JAL x2,+8 写 x2=8，并跳到 PC=12 跳过 x1=99。"""
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "jal_link.hex")
+    await do_reset(dut)
+    await run_cycles(dut, 4)
+
+    assert read_reg(dut, 1) == 0, "JAL 应跳过 PC=8 的 ADDI x1,99"
+    assert read_reg(dut, 2) == 8, f"JAL 链接值 x2={read_reg(dut, 2)}，期望 4+4=8"
+
+
+@cocotb.test()
+async def test_loop_accumulate(dut):
+    """循环累加（loop.hex）：5 轮 acc++，x1=5、x2=0；BNE -8 后向分支覆盖。"""
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "loop.hex")
+    await do_reset(dut)
+    await run_cycles(dut, 17)
+
+    assert read_reg(dut, 1) == 5, f"acc x1={read_reg(dut, 1)}"
+    assert read_reg(dut, 2) == 0, f"counter x2={read_reg(dut, 2)}"

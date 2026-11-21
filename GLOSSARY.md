@@ -21,7 +21,7 @@ _Avoid_: RVV、标准向量扩展、RVV intrinsics
 _Avoid_: command buffer、命令包（指代本结构时）
 
 **Command stream execution（命令流执行）**:
-NPU 式工作模式：硬件状态机按描述符自动遍历存储完成整层计算，复用向量 MAC 通路，CPU 只提交与等待完成。业界通用 NPU 形态，非 Coral NPU 特征。
+NPU 式工作模式：硬件状态机按描述符自动遍历存储完成整层计算，复用向量 MAC 通路，CPU 只提交与等待完成。参考 ARM Ethos-U 命令流与 NVIDIA NVDLA job 提交模型；业界通用 NPU 形态，非 Coral NPU 特征。
 _Avoid_: 指令驱动（指代本模式时）
 
 ## Milestones

@@ -277,3 +277,28 @@ async def test_loop_accumulate(dut):
 
     assert read_reg(dut, 1) == 5, f"acc x1={read_reg(dut, 1)}"
     assert read_reg(dut, 2) == 0, f"counter x2={read_reg(dut, 2)}"
+
+@cocotb.test()
+async def test_cpi_baseline(dut):
+    """CPI=1 精确周期断言（基线程序 loop.hex，动态 17 条指令）。
+
+    手算轨迹：
+      第 16 周期末：执行完第 16 条（第 5 轮 ADDI x2,x2,-1），
+                     pc 应停在 16（最后一条 BNE 的地址），x1=5、x2=0。
+      第 17 周期末：执行完第 17 条（BNE 不跳转），pc 应到 20（自环入口）。
+    早一个周期 pc 还没到自环、晚一个周期已在自环空转——两边都卡死，
+    直接证明每周期恰好退休一条指令，而不是“跑够预算后结果碰巧对”。
+    """
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, "loop.hex")
+    await do_reset(dut)
+
+    await run_cycles(dut, 16)
+    assert int(dut.pc.value) == 16, f"16 周期末 pc={int(dut.pc.value)}，期望 16"
+    assert read_reg(dut, 1) == 5
+    assert read_reg(dut, 2) == 0
+
+    await run_cycles(dut, 1)
+    assert int(dut.pc.value) == 20, f"17 周期末 pc={int(dut.pc.value)}，期望 20"
+    assert read_reg(dut, 1) == 5
+    assert read_reg(dut, 2) == 0

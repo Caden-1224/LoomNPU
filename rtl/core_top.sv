@@ -49,7 +49,8 @@ module core_top (
     // 语义上就是「本周期读旧值、下周期见新值」。
     always_ff @(posedge clk) begin
         logic [31:0] rs1_v, rs2_v;
-        logic [31:0] imm_i, imm_j;
+        logic [31:0] imm_i, imm_s, imm_j;
+        logic [31:0] addr;
         logic [31:0] wb_data, next_pc;
         logic [4:0]  wb_rd;
         logic        wb_en;
@@ -69,6 +70,10 @@ module core_top (
             // 立即数拼接：位序严格照 RV32I 手册，不自己推导。
             // I-type：imm[11:0] 就是 instr[31:20]，符号扩展到 32 位。
             imm_i = {{20{instr[31]}}, instr[31:20]};
+            // S-type：SW 没有 rd 字段，立即数被拆成 [31:25] 与 [11:7] 两段，
+            // 拼接时低位段在高位段之后补回——这是 RV32I 为保住 rs1/rs2
+            // 字段位置做的重排。位序照手册抄，不自己推。
+            imm_s = {{20{instr[31]}}, instr[31:25], instr[11:7]};
             // J-type：imm[20|10:1|11|19:12] 分散在指令高位，按手册重排。
             imm_j = {{11{instr[31]}}, instr[31], instr[19:12],
                      instr[20], instr[30:21], 1'b0};
@@ -118,6 +123,34 @@ module core_top (
                     wb_en   = 1'b1;
                     wb_rd   = instr[11:7];
                     wb_data = {instr[31:12], 12'b0};
+                end
+
+                // LW（I-type）：opcode 0000011，funct3 010（字加载）。
+                // 字节地址转字索引：地址低 2 位是字节内偏移，字对齐访问时
+                // 直接丢掉 [1:0]，用 [9:2] 索引 256 字 dmem。
+                //
+                // ponytail: 字对齐天花板——只支持 32bit 字访存，地址低 2 位
+                // 忽略，非对齐 / 字节 / 半字（LB/LBU/LH/LHU/SB/SH）一律不做，
+                // 非对齐也不 trap。升级路径：按 funct3 区分访问宽度 + 字节使能，
+                // 软件栈需要字节访存时再加。
+                7'b0000011: begin
+                    if (instr[14:12] == 3'b010) begin
+                        addr    = rs1_v + imm_i;
+                        wb_en   = 1'b1;
+                        wb_rd   = instr[11:7];
+                        wb_data = dmem[addr[9:2]];
+                    end
+                end
+
+                // SW（S-type）：opcode 0100011，funct3 010（字存储）。
+                // 只写 dmem、不写寄存器堆——S-type 根本没有 rd 字段。
+                // 和 imem 分开的 dmem 就是 Harvard 结构：同一个周期里取指
+                // 读 imem、访存读写 dmem，互不抢占端口。
+                7'b0100011: begin
+                    if (instr[14:12] == 3'b010) begin
+                        addr = rs1_v + imm_s;
+                        dmem[addr[9:2]] <= rs2_v;
+                    end
                 end
 
                 // JAL（J-type）：opcode 1101111。

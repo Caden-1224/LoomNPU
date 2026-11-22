@@ -49,7 +49,7 @@ module core_top (
     // 语义上就是「本周期读旧值、下周期见新值」。
     always_ff @(posedge clk) begin
         logic [31:0] rs1_v, rs2_v;
-        logic [31:0] imm_i, imm_s, imm_j;
+        logic [31:0] imm_i, imm_s, imm_b, imm_j;
         logic [31:0] addr;
         logic [31:0] wb_data, next_pc;
         logic [4:0]  wb_rd;
@@ -74,6 +74,11 @@ module core_top (
             // 拼接时低位段在高位段之后补回——这是 RV32I 为保住 rs1/rs2
             // 字段位置做的重排。位序照手册抄，不自己推。
             imm_s = {{20{instr[31]}}, instr[31:25], instr[11:7]};
+            // B-type：分支偏移被拆成 imm[12|10:5] 与 imm[4:1|11] 两组，
+            // 因为 [11:8] 要让位给 funct3、[7] 要让位给 imm[11]；最低位
+            // 恒 0（指令 4 字节对齐）。这里的拼接位序照手册原样抄。
+            imm_b = {{19{instr[31]}}, instr[31], instr[7], instr[30:25],
+                     instr[11:8], 1'b0};
             // J-type：imm[20|10:1|11|19:12] 分散在指令高位，按手册重排。
             imm_j = {{11{instr[31]}}, instr[31], instr[19:12],
                      instr[20], instr[30:21], 1'b0};
@@ -151,6 +156,19 @@ module core_top (
                         addr = rs1_v + imm_s;
                         dmem[addr[9:2]] <= rs2_v;
                     end
+                end
+
+                // BEQ / BNE（B-type）：opcode 1100011，funct3 区分。
+                // 关键语义：分支目标 = 当前 pc + imm，不是 pc+4+imm；
+                // 不跳转时保持默认的 pc+4。分支不写寄存器（没有 rd 字段）。
+                // 单周期内比较与 pc 选择都在同一个时钟沿完成，因此 M0 没有
+                // 分支延迟槽、也没有分支惩罚——M1 流水线才需要处理这些。
+                7'b1100011: begin
+                    case (instr[14:12])
+                        3'b000: if (rs1_v == rs2_v) next_pc = pc + imm_b;  // BEQ
+                        3'b001: if (rs1_v != rs2_v) next_pc = pc + imm_b;  // BNE
+                        default: ; // 其他分支不在 M0 清单，按顺序执行
+                    endcase
                 end
 
                 // JAL（J-type）：opcode 1101111。

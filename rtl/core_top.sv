@@ -1,0 +1,117 @@
+// ============================================================================
+// core_top — M0 单周期 RV32I 子集核
+//
+// 原理：单周期（single-cycle）组织把一条指令的 fetch → decode → execute →
+// writeback 全部塞进同一个时钟上升沿内完成，因此每条指令恰好占一个周期，
+// CPI = 1。代价是时钟周期必须长到容纳最慢的一条指令（关键路径 = 取指 +
+// 译码 + ALU + 写回），没有流水线重叠；这正是 M0 要建立的心智模型，也是
+// M1 五级流水线的对比基线。
+//
+// 存储：Harvard 式——指令 ROM（imem）与数据 RAM（dmem）是两个独立数组，
+// 取指与访存各自访问一个，单周期内互不打架，波形上也一眼能分清。
+//
+// ponytail: M0 刻意只做一个模块，不拆 ALU / 译码器 / 寄存器堆子模块。
+// 单周期核全部行为在一个 always_ff 里读完最省心；拆模块属于为未来投机
+// 抽象。升级路径：M1 流水线化时按流水级拆模块，测试缝仍是 core_top 顶层。
+//
+// ponytail: 顶层数组名（regs/imem/dmem）直接暴露给 cocotb 层次化引用，
+// 是 testbench 与实现耦合的已知天花板。升级路径：需要稳定观测接口时加
+// observation wrapper，而不是往核里加 debug 端口。
+// ============================================================================
+module core_top (
+    input  logic clk,
+    input  logic rst
+);
+
+    // ---- 架构状态 ---------------------------------------------------------
+    // 32×32bit 寄存器堆。x0 不设特殊存储：复位清零后，所有写回都带
+    // `rd != 0` 守卫，因此 regs[0] 永远是 0，读侧不需要额外 mux。
+    logic [31:0] regs [0:31];
+
+    // 指令 ROM：256 字，字寻址。pc 是字节地址，所以用 pc[9:2] 取字索引
+    // （低 2 位是字节内偏移，M0 只支持字对齐，直接忽略）。
+    logic [31:0] imem [0:255];
+
+    // 数据 RAM：256 字，字寻址；LW/SW 读写它，与 imem 完全独立。
+    logic [31:0] dmem [0:255];
+
+    // 程序计数器：字节地址。
+    logic [31:0] pc;
+
+    // 取指：组合读指令 ROM。pc[9:2] 覆盖 256 字（1KB 字节空间）。
+    logic [31:0] instr;
+    assign instr = imem[pc[9:2]];
+
+    // ---- 单周期执行 -------------------------------------------------------
+    // 一个 always_ff 完成取指→译码→执行→写回。块内先用阻塞赋值算好
+    // 「下一拍要写什么」（wb_*）和「下一拍 pc 去哪」（next_pc），最后统一
+    // 非阻塞更新寄存器堆与 pc——这样每条指令的读写都发生在同一个时钟沿，
+    // 语义上就是「本周期读旧值、下周期见新值」。
+    always_ff @(posedge clk) begin
+        logic [31:0] rs1_v, rs2_v;
+        logic [31:0] imm_i, imm_j;
+        logic [31:0] wb_data, next_pc;
+        logic [4:0]  wb_rd;
+        logic        wb_en;
+
+        if (rst) begin
+            // 同步高电平复位：PC 归零、寄存器堆全清零，保证每个测试从
+            // 已知状态出发（imem/dmem 由 testbench 在复位释放前载入）。
+            pc <= 32'd0;
+            for (int i = 0; i < 32; i++) begin
+                regs[i] <= 32'd0;
+            end
+        end else begin
+            // 读寄存器堆（组合读，单周期内即取即用）。
+            rs1_v = regs[instr[19:15]];
+            rs2_v = regs[instr[24:20]];
+
+            // 立即数拼接：位序严格照 RV32I 手册，不自己推导。
+            // I-type：imm[11:0] 就是 instr[31:20]，符号扩展到 32 位。
+            imm_i = {{20{instr[31]}}, instr[31:20]};
+            // J-type：imm[20|10:1|11|19:12] 分散在指令高位，按手册重排。
+            imm_j = {{11{instr[31]}}, instr[31], instr[19:12],
+                     instr[20], instr[30:21], 1'b0};
+
+            // 默认：不写回、顺序执行下一条。
+            wb_en   = 1'b0;
+            wb_rd   = 5'd0;
+            wb_data = 32'd0;
+            next_pc = pc + 32'd4;
+
+            case (instr[6:0])
+                // ADDI（I-type）：opcode 0010011，funct3 000。
+                // rd = rs1 + sign_extend(imm[11:0])。
+                7'b0010011: begin
+                    if (instr[14:12] == 3'b000) begin
+                        wb_en   = 1'b1;
+                        wb_rd   = instr[11:7];
+                        wb_data = rs1_v + imm_i;
+                    end
+                end
+
+                // JAL（J-type）：opcode 1101111。
+                // 链接值 = 当前 pc + 4（返回地址）写 rd；pc = pc + imm。
+                // rd=x0 时链接值被 x0 写守卫丢弃，就是「原地自环」的用法。
+                7'b1101111: begin
+                    wb_en   = 1'b1;
+                    wb_rd   = instr[11:7];
+                    wb_data = pc + 32'd4;
+                    next_pc = pc + imm_j;
+                end
+
+                // ponytail: M0 不实现非法指令陷阱（trap），测试只喂合法程序。
+                // 未知编码原地自环，波形里 pc 卡住即可定位。升级路径：软件栈
+                // 需要异常时再加 illegal-instruction exception 与 mtvec/mepc。
+                default: next_pc = pc;
+            endcase
+
+            // 统一写回：rd == 0 的写入被丢弃（x0 硬连线零）。
+            if (wb_en && (wb_rd != 5'd0)) begin
+                regs[wb_rd] <= wb_data;
+            end
+            pc <= next_pc;
+        end
+    end
+
+endmodule

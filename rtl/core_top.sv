@@ -57,7 +57,8 @@ module core_top (
 
         if (rst) begin
             // 同步高电平复位：PC 归零、寄存器堆全清零，保证每个测试从
-            // 已知状态出发（imem/dmem 由 testbench 在复位释放前载入）。
+            // 已知状态出发（imem 由 testbench 在复位释放前载入；dmem 由
+            // 程序自己的 SW 初始化，不参与复位）。
             pc <= 32'd0;
             for (int i = 0; i < 32; i++) begin
                 regs[i] <= 32'd0;
@@ -117,7 +118,8 @@ module core_top (
                         // 无符号比较是另一条 SLTU（不在 M0 清单）。若按
                         // 无符号比，-1 会被当成 0xFFFFFFFF 大于 1，语义就错。
                         {7'b0000000, 3'b010}: wb_data = ($signed(rs1_v) < $signed(rs2_v)) ? 32'd1 : 32'd0;
-                        default: wb_data = 32'd0;
+                        default: wb_en = 1'b0;  // 未支持的 funct 组合：不写回
+
                     endcase
                 end
 
@@ -182,8 +184,10 @@ module core_top (
                 end
 
                 // ponytail: M0 不实现非法指令陷阱（trap），测试只喂合法程序。
-                // 未知编码原地自环，波形里 pc 卡住即可定位。升级路径：软件栈
-                // 需要异常时再加 illegal-instruction exception 与 mtvec/mepc。
+                // 未定义的 opcode 原地自环，波形里 pc 卡住即可定位；已列
+                // opcode 的未支持 funct3/funct7 不写回、按默认 pc+4 顺序执行。
+                // 升级路径：软件栈需要异常时再加 illegal-instruction exception
+                // 与 mtvec/mepc。
                 default: next_pc = pc;
             endcase
 

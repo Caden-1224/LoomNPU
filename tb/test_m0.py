@@ -51,12 +51,17 @@ def read_reg(dut, index):
     return int(dut.regs[index].value)
 
 
+async def boot(dut, hex_name):
+    """每个定向测试的固定开场：启动时钟、载入 hex、复位。"""
+    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
+    load_hex(dut, hex_name)
+    await do_reset(dut)
+
+
 @cocotb.test()
 async def test_smoke(dut):
     """ADDI x1,x0,42 + JAL 自环：x1=42、x0=0、pc 停在 4。"""
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "smoke.hex")
-    await do_reset(dut)
+    await boot(dut, "smoke.hex")
     await run_cycles(dut, 2)
 
     assert read_reg(dut, 1) == 42, f"x1={read_reg(dut, 1):#x}, want 42"
@@ -83,9 +88,7 @@ async def test_arith_logic_imm(dut):
     PC=52 SLT  x14,x1,x1   -> x14=0（相等）
     PC=56 JAL  x0,0        -> 自环
     """
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "arith.hex")
-    await do_reset(dut)
+    await boot(dut, "arith.hex")
     await run_cycles(dut, 15)
 
     assert read_reg(dut, 1) == 20
@@ -107,9 +110,7 @@ async def test_arith_logic_imm(dut):
 @cocotb.test()
 async def test_x0_write_discard(dut):
     """x0 写丢弃：I-type 与 R-type 各写一次 x0，regs[0] 仍为 0。"""
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "x0.hex")
-    await do_reset(dut)
+    await boot(dut, "x0.hex")
     await run_cycles(dut, 5)
 
     assert read_reg(dut, 0) == 0, "x0 写入必须被丢弃"
@@ -120,9 +121,7 @@ async def test_x0_write_discard(dut):
 @cocotb.test()
 async def test_reset_initial_state(dut):
     """reset 后确定性初始状态：先跑出非零寄存器，再复位，regs 全 0、pc=0。"""
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "arith.hex")
-    await do_reset(dut)
+    await boot(dut, "arith.hex")
     await run_cycles(dut, 15)
     assert read_reg(dut, 1) == 20, "复位前应已执行程序"
 
@@ -135,9 +134,7 @@ async def test_reset_initial_state(dut):
 @cocotb.test()
 async def test_raw_dependency_chain(dut):
     """背靠背 RAW 依赖链：单周期下无需停顿，x1=3、x2=6、x3=9。"""
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "raw.hex")
-    await do_reset(dut)
+    await boot(dut, "raw.hex")
     await run_cycles(dut, 5)
 
     assert read_reg(dut, 1) == 3
@@ -154,13 +151,14 @@ async def test_lw_sw_roundtrip(dut):
     PC=12 LW   x3,0(x2)   -> x3=42
     PC=16 JAL  x0,0
     """
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "lwsw.hex")
-    await do_reset(dut)
+    await boot(dut, "lwsw.hex")
     await run_cycles(dut, 5)
 
     assert read_reg(dut, 3) == 42, f"LW 读回 x3={read_reg(dut, 3)}"
     assert int(dut.dmem[4].value) == 42, f"dmem[4]={int(dut.dmem[4].value)}"
+    # Harvard 独立性：SW 只写 dmem，不能碰到同一字索引的指令 ROM。
+    # imem[4] 是 PC=16 的 JAL 指令 0000006F；若共享存储会被 42 覆盖。
+    assert int(dut.imem[4].value) == 0x0000006F, "SW 不应改写指令 ROM"
 
 
 @cocotb.test()
@@ -170,9 +168,7 @@ async def test_lw_sw_multiple_words(dut):
     x1=11 -> dmem[0]，x2=22 -> dmem[100]（字节地址 400），x3=33 -> dmem[2]（字节地址 8）；
     LW 依次读回 x7=11、x8=22、x9=33。
     """
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "lwsw_multi.hex")
-    await do_reset(dut)
+    await boot(dut, "lwsw_multi.hex")
     await run_cycles(dut, 13)
 
     assert int(dut.dmem[0].value) == 11
@@ -193,9 +189,7 @@ async def test_lw_negative_offset(dut):
     PC=12 ADDI x3,x2,4    -> x3=20
     PC=16 LW   x4,-4(x3)  -> addr=16 -> dmem[4]=77
     """
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "lwsw_neg.hex")
-    await do_reset(dut)
+    await boot(dut, "lwsw_neg.hex")
     await run_cycles(dut, 6)
 
     assert read_reg(dut, 4) == 77, f"负偏移 LW 得到 x4={read_reg(dut, 4)}"
@@ -209,9 +203,7 @@ async def test_sw_does_not_write_register(dut):
     SW x1,16(x2) 的指令位 [11:7] 恰为非零（10000）。若实现误把它当 rd，
     x16 会被污染；正确实现下 x16 保持 99，且 dmem[4]=5。
     """
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "sw_nowrite.hex")
-    await do_reset(dut)
+    await boot(dut, "sw_nowrite.hex")
     await run_cycles(dut, 5)
 
     assert read_reg(dut, 16) == 99, f"SW 误写 x16={read_reg(dut, 16)}"
@@ -232,9 +224,7 @@ async def test_beq_taken_and_not_taken(dut):
     PC=32 ADDI x7,x0,777
     PC=36 JAL  x0,0
     """
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "beq.hex")
-    await do_reset(dut)
+    await boot(dut, "beq.hex")
     await run_cycles(dut, 10)
 
     assert read_reg(dut, 3) == 0, "BEQ 相等应跳过 x3=111"
@@ -245,9 +235,7 @@ async def test_beq_taken_and_not_taken(dut):
 @cocotb.test()
 async def test_bne_taken_and_not_taken(dut):
     """BNE 两方向：不等跳 +8 跳过 x3=111；相等顺序执行到 x5=555。"""
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "bne.hex")
-    await do_reset(dut)
+    await boot(dut, "bne.hex")
     await run_cycles(dut, 8)
 
     assert read_reg(dut, 3) == 0, "BNE 不等应跳过 x3=111"
@@ -258,9 +246,7 @@ async def test_bne_taken_and_not_taken(dut):
 @cocotb.test()
 async def test_jal_link_value(dut):
     """JAL 链接值 = PC+4：PC=4 的 JAL x2,+8 写 x2=8，并跳到 PC=12 跳过 x1=99。"""
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "jal_link.hex")
-    await do_reset(dut)
+    await boot(dut, "jal_link.hex")
     await run_cycles(dut, 4)
 
     assert read_reg(dut, 1) == 0, "JAL 应跳过 PC=8 的 ADDI x1,99"
@@ -270,10 +256,31 @@ async def test_jal_link_value(dut):
 @cocotb.test()
 async def test_loop_accumulate(dut):
     """循环累加（loop.hex）：5 轮 acc++，x1=5、x2=0；BNE -8 后向分支覆盖。"""
-    cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
-    load_hex(dut, "loop.hex")
-    await do_reset(dut)
+    await boot(dut, "loop.hex")
     await run_cycles(dut, 17)
 
     assert read_reg(dut, 1) == 5, f"acc x1={read_reg(dut, 1)}"
     assert read_reg(dut, 2) == 0, f"counter x2={read_reg(dut, 2)}"
+
+@cocotb.test()
+async def test_cpi_baseline(dut):
+    """CPI=1 精确周期断言（基线程序 loop.hex，动态 17 条指令）。
+
+    手算轨迹：
+      第 16 周期末：执行完第 16 条（第 5 轮 ADDI x2,x2,-1），
+                     pc 应停在 16（最后一条 BNE 的地址），x1=5、x2=0。
+      第 17 周期末：执行完第 17 条（BNE 不跳转），pc 应到 20（自环入口）。
+    早一个周期 pc 还没到自环、晚一个周期已在自环空转——两边都卡死，
+    直接证明每周期恰好退休一条指令，而不是“跑够预算后结果碰巧对”。
+    """
+    await boot(dut, "loop.hex")
+
+    await run_cycles(dut, 16)
+    assert int(dut.pc.value) == 16, f"16 周期末 pc={int(dut.pc.value)}，期望 16"
+    assert read_reg(dut, 1) == 5
+    assert read_reg(dut, 2) == 0
+
+    await run_cycles(dut, 1)
+    assert int(dut.pc.value) == 20, f"17 周期末 pc={int(dut.pc.value)}，期望 20"
+    assert read_reg(dut, 1) == 5
+    assert read_reg(dut, 2) == 0

@@ -14,34 +14,8 @@ stall / bubble / flush 是内部实现，只用波形看，不在测试里断言
 
 import cocotb
 
-from common import boot as boot_core
-from common import do_reset, read_reg, run_cycles
-
-
-async def boot(dut, hex_name):
-    """清空 dmem 后再走公共 boot。
-
-    同一个仿真进程里多个 cocotb 测试共享顶层 dmem（RTL 按 M0 约定不复位它），
-    前一个测试写过的字会残留。定向测试要从未污染的 dmem 出发，所以在载入
-    程序前先清零——这是 testbench 的初始化，与 RTL 行为无关。
-    """
-    for i in range(256):
-        dut.dmem[i].value = 0
-    await boot_core(dut, hex_name)
-
-
-def check_regs(dut, expected):
-    """按 {寄存器号: 期望值} 断言寄存器堆。"""
-    for idx, want in expected.items():
-        got = read_reg(dut, idx)
-        assert got == want, f"x{idx}={got:#010x}, want {want:#010x}"
-
-
-def check_dmem(dut, expected):
-    """按 {字索引: 期望值} 断言数据存储。"""
-    for idx, want in expected.items():
-        got = int(dut.dmem[idx].value)
-        assert got == want, f"dmem[{idx}]={got:#010x}, want {want:#010x}"
+from common import boot_fresh as boot
+from common import check_dmem, check_regs, do_reset, read_reg, run_cycles
 
 
 # ---------------------------------------------------------------------------

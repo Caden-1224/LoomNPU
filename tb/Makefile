@@ -8,9 +8,8 @@ EXTRA_ARGS += --trace
 
 # CORE：m0 = 单周期基线（rtl/core_top.sv，冻结不改）
 #       m1a = 五级流水全停顿，m1b = 五级流水 + forwarding（同在 rtl/core_m1.sv，
-#       由 M1 的 02/03 票创建，用 FORWARD 参数区分）。
-# 两档 RTL 还没写：眼下选 m1a/m1b 会因缺 rtl/core_m1.sv 由 make 直接报错并指名
-# 缺的文件，不会静默跑回 m0 冒充绿色流水线回归。
+#       用 FORWARD 参数区分）。m1b 档在下面用 -GFORWARD=1 编译。
+# 选未知档由上面的 $(error) 拦住，不会静默跑回 m0 冒充绿色回归。
 CORE ?= m0
 ifneq ($(filter m0 m1a m1b,$(CORE)),$(CORE))
 $(error CORE 只能是 m0 / m1a / m1b，当前为 '$(CORE)')

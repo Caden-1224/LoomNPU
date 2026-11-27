@@ -54,3 +54,29 @@ async def boot(dut, hex_name):
     cocotb.start_soon(Clock(dut.clk, 10, units="ns").start())
     load_hex(dut, hex_name)
     await do_reset(dut)
+
+
+async def boot_fresh(dut, hex_name):
+    """清空 dmem 后再走 boot，供 M1 的流水线测试使用。
+
+    同一个仿真进程里多个 cocotb 测试共享顶层 dmem（RTL 按 M0 约定不复位它），
+    前一个测试写过的字会残留。M1 的定向测试要从未污染的 dmem 出发，所以在
+    载入程序前先清零；test_m0 的程序自己写 dmem，仍用 boot，行为不变。
+    """
+    for i in range(256):
+        dut.dmem[i].value = 0
+    await boot(dut, hex_name)
+
+
+def check_regs(dut, expected):
+    """按 {寄存器号: 期望值} 断言寄存器堆。"""
+    for idx, want in expected.items():
+        got = read_reg(dut, idx)
+        assert got == want, f"x{idx}={got:#010x}, want {want:#010x}"
+
+
+def check_dmem(dut, expected):
+    """按 {字索引: 期望值} 断言数据存储。"""
+    for idx, want in expected.items():
+        got = int(dut.dmem[idx].value)
+        assert got == want, f"dmem[{idx}]={got:#010x}, want {want:#010x}"

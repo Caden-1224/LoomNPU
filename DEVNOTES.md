@@ -39,7 +39,7 @@
 ### 重要数据
 
 - 私有工作区：`D:\Desktop\LoomNPU`（保留 `.scratch` / `.agents` / `AGENTS.md` / `LoomNPU.md`）。
-- 公开仓库：`/home/caden/work/LoomNPU`（WSL ext4），18 个文件；按 M0 六个里程碑拆成 6 个提交（`74d4d8d` 2026-11-10 → `d29ac0f` 2026-11-23）。
+- 公开仓库：`/home/caden/work/LoomNPU`（WSL ext4），18 个文件；按 M0 六个里程碑拆成 6 个提交（`65bc67a` 2026-11-10 → `853f15c` 2026-11-23）。
 - 公开仓库内容：`rtl/`、`tb/`、`README.md`、`.gitignore`；不含 docs、GLOSSARY、LoomNPU 规划文档与 AI 脚手架。
 - 公开仓库回归：14/14 PASS（WSL 原生 ext4）。
 
@@ -83,7 +83,7 @@ M1 票 01 完成：`tb/Makefile` 增加 `CORE` 选档（m0 / m1a / m1b），test
 
 ### 里程碑
 
-M1 票 02 完成：新增 `rtl/core_m1.sv`（模块名 core_top，FORWARD 参数就位）与 `tb/test_m1a.py` 22 项定向回归，新增 9 个 hex fixture；M0 基线核与 14 项回归未动。WSL 公开仓库两个提交：`17e8c1d`（01 选档，补交）、`a8d00e2`（02 M1a）。
+M1 票 02 完成：新增 `rtl/core_m1.sv`（模块名 core_top，FORWARD 参数就位）与 `tb/test_m1a.py` 22 项定向回归，新增 9 个 hex fixture；M0 基线核与 14 项回归未动。WSL 公开仓库两个提交：`f770fcd`（01 选档，补交）、`3b60b94`（02 M1a）。
 
 ### 重要数据
 
@@ -108,4 +108,50 @@ M1 票 02 完成：新增 `rtl/core_m1.sv`（模块名 core_top，FORWARD 参数
 - **arith 的终点不是最后写回指令**：d14 SLT 写 0 与初值相同，按「状态首次齐全」N=23 而非 24。
 - **x0_nostall 原程序无可观测终值**：只写 x1=0 时复位态就是终态；加 `ADDI x2,x0,7` 使无停顿/误停可区分（N=7 vs 10）。
 - 票内 raw.hex 手算示例与仓库现有 fixture 不是同一程序；以实际 fixture 重推 N=17。
-- 01 票的 WSL 提交一直待确认；本次按 /implement 一并提交（`17e8c1d`），02 为 `a8d00e2`。
+- 01 票的 WSL 提交一直待确认；本次按 /implement 一并提交（`f770fcd`），02 为 `3b60b94`。
+
+## 2026-11-27 · M1 票 03：M1b forwarding 核
+
+### 里程碑
+
+M1 票 03 完成：`rtl/core_m1.sv` 的 `FORWARD=1` 路径打开 EX/MEM→EX、MEM/WB→EX 两条 forwarding 与 load-use interlock，新增 `tb/test_m1b.py` 26 项定向回归与 4 个 hex fixture；testbench helper 上移到 `tb/common.py`。WSL 公开仓库提交 `7115065`（`M1 03: M1b forwarding 核与 26 项定向回归`）。
+
+### 重要数据
+
+- 环境：WSL2 Ubuntu-22.04 ext4 `/home/caden/work/LoomNPU`；Verilator **5.028**、cocotb **1.9.2**、Python 3.10。
+- `make CORE=m1b`（清 `sim_build/m1b` 重建）：**26/26 PASS，0 skip**，sim time **3320.03 ns**；`-GFORWARD=1` 进入 elab，clean build 无 Verilator warning。
+- `make CORE=m1a`：**22/22 PASS**，3660.02 ns（FORWARD=0 等价，02 票 sim time 未变）；`make CORE=m0`：**14/14 PASS**，1572.01 ns。
+- loop.hex：**M1b=28 < M1a=42**，差 14 = 终点前消除的 14 个停顿气泡（M1a 共 17 个，末条 BNE 的 3 个在终点后）；M1b BNE 决议沿 edge 7/12/17/22/27。
+- 其余精确周期（M1b / M1a）：smoke 5/5、arith 17/23、x0 6/6、raw 8/17、lwsw 8/11、lwsw_multi 16/25、lwsw_neg 9/15、sw_nowrite 7/10、beq 14/20、bne 12/15、jal_link 6/6、raw_d2 7/9、raw_d3 8/9、load_use 10/15、branch_dep 10/13、branch_dep_nt 9/12、sw_data_dep 8/11、jal_link_dep 8/9、flush_probe 10/13、x0_nostall 7/7；新增 fwd_priority 7、fwd_d2 7、lw_sw 11、lw_branch 13。
+- md5：`core_m1.sv` `9b91498236b8745b33177f3dce9f07cf`、`common.py` `5d465c90a434730e76ad5e9c8471910b`、`test_m1a.py` `190e204b5fdb17ba25cb31ab6598e1f5`、`test_m1b.py` `e9dd9abf89b34717ce4e55e9045bdccf`、`hex/README.md` `b06c713b14d4cfc8cdb51bb49a8e627d`、`Makefile` `7707cbef18a5adb478885b575d56d49f`。
+
+### 实现方法
+
+- EX 入口两条 forwarding：EX/MEM→EX 取 `ex_mem.alu_result`，MEM/WB→EX 取 `mem_wb.wb_data`（LW 已是 dmem 读出值）；每口三选一 mux，newest-first（EX/MEM 优先）。ALU、分支比较、访存地址与 store data 共用 `ex_rs1_v/ex_rs2_v`；store data 在 EX 选路后随 EX/MEM 到 MEM。
+- 数据停顿只剩 load-use：`id_load_use` 在 ID 命中 EX 段的 LW（`mem_read`、rd≠0、实际源匹配）停 1 拍；FORWARD=1 时 `id_stall = id_load_use`，不叠加全停顿。分支仍在 EX 决议，taken 冲刷 IF/ID 与 ID/EX，2 拍惩罚不变，比较用 forwarding 后的值。
+- **MEM/WB→ID 旁路**：距离 3 的生产者在消费者 ID 那一拍还在 MEM/WB，下一拍消费者进 EX 时已离开流水线；两条 EX 路径接不到，且本设计不做寄存器堆半拍 tricks。故在 ID 读处显式旁路 `mem_wb.wb_data` 进 ID/EX 锁存器。加它之后「只剩 load-use」才真正成立；不加则 raw_d3/arith/sw_data_dep/jal_link_dep 会错。
+- 共用谓词 `wb_hit(valid, wb_en, rd, src)`；`id_ex.uses_rs1/rs2` 随译码锁存，ID 旁路与 EX mux 按实际源选路。`parameter int FORWARD` + 1 位 `forward_en` 规避 `-GFORWARD=1` 对 1 位 parameter 的 WIDTHTRUNC 构建失败。
+- helper 上移：`common.py` 新增 `boot_fresh`（清 dmem 后 boot）、`check_regs`、`check_dmem`；test_m1a/test_m1b 共用，test_m0 的 `boot` 不变。
+
+### 踩坑与修复
+
+- **票面「只有两条 EX 路径 / WB 后 ID 读天然最新」不成立于距离 3**：单沿非阻塞写回 + ID 锁存操作数时，距离 3 的 ID 读发生在写回沿之前，生产者下一拍已离开 MEM/WB。修复是显式的 MEM/WB→ID 旁路（spec 修正，票 Comments 记录），不是加 WB→EX 第三条 EX 路径。
+- **票面 raw.hex「3+4=7（M1a=13）」是旧手算**：仓库 raw.hex 有 4 条写寄存器指令（PC0/4/8/12 + JAL），M1a=17、M1b=8；测试以实际 fixture 为准。
+- **`-GFORWARD=1` 与 1 位 parameter**：Verilator 把 `-G` 值当 32 位常量，赋给 `bit` 触发 WIDTHTRUNC 并中止构建。改为 `parameter int FORWARD = 0` + 1 位 `forward_en`，两种模式 lint 干净。
+- **Windows 编辑工具把文件 mode 从 755 改成 644**：提交前用 `chmod 755` 恢复并 `git commit --amend`，公开仓库 diff 无 mode 噪声。
+- **testbench helper 重复**：test_m1b 最初复制 test_m1a 的 boot/check_regs/check_dmem；review 后上移 `common.py`，02 票「第二个使用者再上移」的挂账结清。
+- dmem 在同一仿真进程测试间残留的问题沿 02 票的 `boot_fresh`（清 256 字）处理。
+
+## 2026-11-27 · 公开仓库提交身份修正
+
+### 重要数据
+
+- 发现公开仓库 9 个提交的作者/提交者为 `Caden <caden@users.noreply.github.com>`，与 GitHub 账号 **Caden-1224**（id 216401613）不匹配，GitHub 不会把提交挂到账号下。
+- 用 `git filter-branch --env-filter` 把 9 个提交的作者与提交者统一改为 `Caden-1224 <216401613+Caden-1224@users.noreply.github.com>`，`git push --force-with-lease` 更新远端；新 HEAD `7115065`。
+- 代码树未变：`git diff cb3dede 7115065` 为空（旧 hash 仅作本次改写前记录，已不可达）。
+- 旧 hash → 新 hash：74d4d8d→65bc67a、77d14f0→e8fb181、59da617→9eb7a3a、c78dbe3→dd7cde9、b60fe9b→69afe58、d29ac0f→853f15c、17e8c1d→f770fcd、a8d00e2→3b60b94、cb3dede→7115065。DEVNOTES 与 M1 票 Comments 的 WSL hash 引用已同步更新。
+
+### 踩坑与修复
+
+- 之前提交时用了 `caden@users.noreply.github.com`（错误的账号名），GitHub 上不显示为 Caden-1224。以后公开仓库固定用 `Caden-1224 <216401613+Caden-1224@users.noreply.github.com>`；本地 WSL 仓库 git config 已改。
+- 重写历史会改所有 hash；票/笔记里的旧 hash 必须同步替换，否则记录失效。force-push 前用 `git diff <old> <new>` 确认代码树未变。

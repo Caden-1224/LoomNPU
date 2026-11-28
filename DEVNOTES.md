@@ -187,3 +187,73 @@ M1 票 04 完成（承接 02 票 M1a 与 03 票 M1b）：公开仓库新增 `doc
 - **WSL 包裹命令的变量坑**：`wsl.exe ... bash -lc 'for c in ...; do ... $c ...'` 在 Windows 侧执行时 `$c` 被提前吞掉，导致空 CORE 假跑；回归命令需显式写三档（或落脚本）。
 - **快照同步**：改动的 `tb/test_m0.py` 与新增 `docs/m1-cycle-comparison.md` 复制回私有侧后，9 个关键文件 md5 全量对齐，避免两侧漂移。
 - **M0 基线文档的旧「加速比」表述**：`docs/m0-cycle-baseline.md` 用途声明里曾计划「计算流水线相对 M0 的加速比」，与 spec 的诚实口径冲突。按 04 票「M0 基线文档不改写」的要求保留原文，由 M1 对比文档的诚实口径取代该规划；任何对外表述不得据此宣称对 M0 的加速比。
+
+## 2026-11-28 · M2 spec 发布（/to-spec，规划会话，无仿真）
+
+### 里程碑
+
+M1 闭环后启动 M2：spec 已发布到本地 tracker `.scratch/m2-decoupled-vector-backend/spec.md`，Status: ready-for-agent。规划里「M2 开工时定」的四项悬置决策经用户批量确认（全部按推荐档）：
+
+- 测试缝：复用核顶层唯一缝，只新增 `vregs` 观测数组（common.py 加 check_vregs），不开后端模块缝。
+- 向量形态：VLEN=128 = 4×32bit lane，v0-v7；4 条指令 VLE32 / VSE32 / VMAC（vd[i]+=vs1[i]*vs2[i]）/ VXOR（清零惯用法）。
+- 编码：custom-0 opcode（0001011）+ 复用 I/S/R-type 字段布局，funct3 选指令；ADR-0001 边界内。
+- 队列/ROB：指令队列深度 4 + 显式独立 ROB 深度 4（教学件，单后端按序完成）。
+
+### 实现方法（spec 关键设计，未实现未验证）
+
+- 标量前端固化 M1b 行为（forwarding 恒开，不留 FORWARD 参数）；向量指令 ID 级发射进队列即放行，标量不等待完成。
+- 记分板 8bit 发射置位/退休清除，挡向量 RAW/WAW；队列条目传编号不传操作数，后端执行时读 vregs。
+- dmem 保序用双向 memory barrier（标量访存等向量访存退休；向量访存等标量流水线访存排空），`ponytail:` 标明升级路径是地址重叠检测。
+- 后端单执行单元逐 lane（每条向量指令 4 lane 周期）；空载发射→退休参考 6 拍（手算参考，以实跑为准）。
+- 诚实口径：M2 只报向量 kernel 周期数与解耦重叠省拍数，不报加速比（标量 ISA 无 MUL，公平基线是档位二的事）；纯标量程序 m2 与 m1b 周期数应逐条一致（loop.hex=28 作强断言）。
+
+### 踩坑与修复
+
+- 本次为规划会话，无实跑数据；所有时序数字均为手算参考，未验证，不得对外引用。
+- 流程注意：/to-spec 会话无先前对话上下文时，先读 tracker 既有 spec（M0/M1）与 DEVNOTES 确定当前里程碑，再按 skill 要求把测试缝与悬置决策一并批量确认，不逐项采访。
+
+## 2026-11-28 · M2 实现票发布（/to-tickets，规划会话，无仿真）
+
+### 里程碑
+
+M2 spec 拆为 6 票线性链，发布到 `.scratch/m2-decoupled-vector-backend/issues/`，全部 ready-for-agent（用户要求写给低级模型执行，详细度高于 M1 票）：01 核骨架与 m2 选档 → 02 VLE32（队列+记分板+ROB+后端 FSM 一次建齐）→ 03 VSE32+双向 barrier → 04 VMAC/VXOR+RAW/WAW → 05 队列满/冲刷/mac_loop/解耦探针 → 06 周期文档+规划回写+闭环。拆分粒度经用户确认（6 票推荐档）。
+
+### 实现方法（票面契约，未实现未验证）
+
+- 票面给全：新 fixture 指令字预拼（custom-0 编码公式 + 逐条 hex 表）、边沿级时序模型、逐拍 trace 表、barrier 死锁规避契约（后端门只查 id_ex/ex_mem 不查 if_id）、坑位预告。
+- 关键细化（相对 spec）：发射预算 = q_count+rob_count==4 合并预算（防 ROB 溢出，02 票 ponytail 记录，06 票回写 ADR-0001）；状态可见性规则（记分板/计数器退休沿更新、下一拍放行，与 MEM/WB→ID 旁路的当拍可见区分）。
+- 量化口径：decouple_probe 参考 N=16 < 串行化上界 22（省 6 拍），M2 唯一收益声明，不是加速比。
+
+### 踩坑与修复
+
+- **票面 trace 差 1 拍自查修正**：初稿把「退休沿清记分板」当成当拍放行（vse_basic N=11、barrier N=17、vxor_zero N=17 等），与 M1a「生产者离开 WB 下一拍放行」矛盾；统一修正为退休沿下一拍放行（vse_basic 12、barrier_scalar_after_vec 18、vxor_zero 18、vmac_raw_chain 24、waw_probe 18），并把状态可见性规则显式写进 02 票契约。所有 N 仍标手算参考、以实跑为准。
+- **解耦探针构造坑（写进 05 票教学点）**：ID 停顿冻结整个前端，把独立标量放在会 RAW 停顿的向量链后面得不到重叠；decouple_probe 用两条独立 VMAC 先成功发射、标量紧随其后才有省拍。
+- 本次为规划会话，无实跑数据；票面所有周期数字均为手算参考，未验证，不得对外引用。
+
+## 2026-11-28 · M2 票 01 完成（m2 选档与核骨架）
+
+### 里程碑
+
+M2 第一票完成：`make CORE=m2` 选档上线，M2 核骨架（M1b 标量前端固化）与 `vregs` 观测数组落地。公开仓库两次 commit（均未推送）：`e2054ed`（`M2 01: m2 核骨架、vregs 观测与 27 项回归`）、`7763a0a`（`M2 01: 审查修复（vregs 位置、复制近路标注）`）；三个改动文件已同步回私有侧且 md5 对齐。
+
+### 重要数据（实跑）
+
+- 工具：Verilator 5.028（2024-08-21 rev v5.028）/ cocotb 1.9.2 / Python 3.10.12。
+- 四档回归（各用一条显式命令，0 fail / 0 skip）：m0 **15/15**、m1a **22/22**、m1b **26/26**、m2 **27/27**。
+- m2 = 26 项复用测试（架构期望与精确周期一字未改）+ `test_vregs_reset`；`loop.hex` 精确周期 **28**（27 拍终值未齐 / 28 拍齐）在 m2 通过，证明标量前端与 M1b 逐拍一致。
+- m2 clean build（`rm -rf sim_build/m2`）无 Verilator warning / error。
+- 关键测试值：`test_vregs_reset` 在 arith.hex 跑 12 拍后复位，pc=0、regs[0..31]=0、vregs[0..7]=0；重跑 17 拍到达与 `test_arith_logic_imm` 相同的终值（x1=20、x13=1 等）。
+
+### 实现方法
+
+- `rtl/core_m2.sv` 从 core_m1.sv 复制：删除 `FORWARD` 参数、`forward_en` 与 M1a 全停顿死路径（`raw_hazard`、`id_full_stall`、ex/mem/wb_hazard 谓词）；EX 两条 forwarding 与 MEM/WB→ID 旁路无条件生效；`id_stall = id_load_use`。
+- 新增 `logic [127:0] vregs [0:7]` 紧跟 `regs`，复位块清零；本票无向量写逻辑。lane 打包约定（lane i = `vregs[v][32*i +: 32]`，lane 0 对应 dmem 低地址字）写入声明注释。
+- `tb/Makefile` 增加 m2 档：filter 改 `m0 m1a m1b m2`，`VERILOG_SOURCES` 三选一，m2 无 `COMPILE_ARGS`。
+- `tb/test_m2.py` 复制 `test_m1b.py`：26 项测试逐字未动（只改文件头 docstring），新增 `test_vregs_reset`；`common.py` 未改。
+- 同步 md5（审查修复后终态）：core_m2.sv `be865eac16c67ac0c297aecbfecf3cf9`、Makefile `17b1ca1447d51c359314477126c2a3fb`、test_m2.py `e3522b986680f83c24e85e81ab3e7c69`。
+- code-review 双轴结论：Standards 2 项硬违规（vregs 未紧跟 regs；复制近路缺 ponytail 标注）+ 4 项判断项；Spec 1 项缺失（同上第一条）、无 scope creep。修复：vregs 移到 regs 紧邻、删除 `id_stall` 纯别名（直接用 `id_load_use`）、补复制近路的 ponytail 与「02 票」歧义澄清、Makefile 档位描述改「核骨架」；测试内重复期望与「02 票」原文按票面冻结不改。修复后 m2 clean 27/27（无 warning）、m0 15/15、m1a 22/22、m1b 26/26。
+
+### 踩坑与修复
+
+- **wsl.exe --cd 报错**：本会话 `wsl.exe -d Ubuntu-22.04 --cd /home/caden/work/LoomNPU` 报 `Wsl/ERROR_PATH_NOT_FOUND`，而该路径实际存在；改用 `-- bash -lc 'cd /home/caden/work/LoomNPU && ...'` 正常。后续沿用后一种写法。
+- **mode 漂移**：Windows 侧编辑 `tb/Makefile` 后 mode 755→644；提交前 `chmod 755` 恢复，commit 无 mode 变更。

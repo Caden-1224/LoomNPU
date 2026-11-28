@@ -10,8 +10,8 @@ EXTRA_ARGS += --trace
 # CORE：m0  = 单周期基线（rtl/core_top.sv，冻结不改）
 #       m1a = 五级流水全停顿，m1b = 五级流水 + forwarding（同在 rtl/core_m1.sv，
 #             用 FORWARD 参数区分）。m1b 档在下面用 -GFORWARD=1 编译。
-#       m2  = M1b 标量前端固化 + 向量后端骨架（rtl/core_m2.sv，forwarding 恒开，
-#             不再有参数；vregs 观测数组本档起出现）。
+#       m2  = M2 核骨架：M1b 标量前端固化（rtl/core_m2.sv，forwarding 恒开、
+#             不再有参数；vregs 观测数组本档起出现，向量后端 M2 02 票起叠加）。
 # 选未知档由上面的 $(error) 拦住，不会静默跑回 m0 冒充绿色回归。
 CORE ?= m0
 ifneq ($(filter m0 m1a m1b m2,$(CORE)),$(CORE))

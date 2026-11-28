@@ -4,7 +4,7 @@
 // 原理：M2 在 M1b 五级流水标量前端之上挂一个解耦（decoupled）向量后端：
 // 向量指令在 ID 级发射进指令队列后，标量前端立刻继续取指执行，不等待向量
 // 完成；后端按序消费队列、逐 lane 执行，结果经 ROB 按序退休。本票（01）只
-// 落标量前端与 vregs 观测数组，向量队列 / 记分板 / ROB / 后端 FSM 从 02 票
+// 落标量前端与 vregs 观测数组，向量队列 / 记分板 / ROB / 后端 FSM 从 M2 02 票
 // 起叠加，届时文件头补解耦结构的完整数据通路图。
 //
 // 标量前端仍是五级流水，相邻指令在不同级重叠执行，同一时刻最多五条在飞：
@@ -23,6 +23,11 @@
 // EX/MEM→EX 与 MEM/WB→EX 两条 forwarding 路径、ID 读的 MEM/WB→ID 旁路、
 // load-use interlock 全部无条件生效——纯标量程序在 M2 与 M1b 上必须逐拍
 // 一致（loop.hex 均为 28 拍），这是本核不改写标量时序的强断言。
+//
+// ponytail: 整文件复制 core_m1.sv 再固化 M1b 规则，是 M2 最大的刻意近路：
+// 天花板是标量前端的任何修复都要在两个 RTL 文件同步（漏一处就会让 m2 与
+// m1b 周期不一致）。升级路径：标量前端再要改动时，先把共用部分抽成 include
+// 或独立模块，两档各自组合；M2 期间前端冻结，所以先复制。
 //
 // ponytail: 单个模块、按流水级分段组织，不预拆 hazard unit / ALU 子模块。
 // 五级在一个文件里从上到下读完，正好对应波形里的五栏；拆模块属于为未来投机
@@ -46,19 +51,19 @@ module core_top (
     // `rd != 0` 守卫，因此 regs[0] 永远是 0，读侧不需要额外 mux。
     logic [31:0] regs [0:31];
 
+    // 向量寄存器堆：8 × 128bit（v0-v7）；v0 无特殊语义，不是恒零寄存器。
+    // lane 打包约定（全 M2 通用）：lane i 占 vregs[v][32*i +: 32]，lane 0 是
+    // 最低 32 位、对应 dmem 低地址字；128bit 期望值 =
+    // d[3]<<96 | d[2]<<64 | d[1]<<32 | d[0]。
+    // 本票只有复位一个写入口；向量写回从 M2 02 票的退休（retire）路径接入。
+    logic [127:0] vregs [0:7];
+
     // 指令 ROM：256 字，字寻址。pc 是字节地址，所以用 pc[9:2] 取字索引
     // （低 2 位是字节内偏移，只支持字对齐，直接忽略）。
     logic [31:0] imem [0:255];
 
     // 数据 RAM：256 字，字寻址；LW/SW 读写它，与 imem 完全独立。
     logic [31:0] dmem [0:255];
-
-    // 向量寄存器堆：8 × 128bit（v0-v7）；v0 无特殊语义，不是恒零寄存器。
-    // lane 打包约定（全 M2 通用）：lane i 占 vregs[v][32*i +: 32]，lane 0 是
-    // 最低 32 位、对应 dmem 低地址字；128bit 期望值 =
-    // d[3]<<96 | d[2]<<64 | d[1]<<32 | d[0]。
-    // 本票只有复位一个写入口；向量写回从 02 票的退休（retire）路径接入。
-    logic [127:0] vregs [0:7];
 
     // 程序计数器：字节地址，含义与 M0 观测一致——它是 IF 级本拍取指的地址。
     logic [31:0] pc;
@@ -287,7 +292,7 @@ module core_top (
     // 接不到它。一个容易忽略的细节：常说「WB 生效沿之后寄存器堆已是新值，
     // ID 组合读天然最新」，但那只对距离 ≥4 成立——距离 3 的 ID 读发生在
     // 写回沿之前。教科书用「寄存器堆写前半拍、读后半拍」补这一拍，本设计
-    // 刻意不做半拍 tricks（02 票契约），所以在 ID 读这一处显式旁路：命中
+    // 刻意不做半拍 tricks（M1 02 票契约），所以在 ID 读这一处显式旁路：命中
     // MEM/WB 的 wb_data 就直接送进 ID/EX 锁存器。它补的是 ID 读的同沿
     // 可见性，不是第三条 EX forwarding 路径；若命中更年轻的 EX/MEM 生产者，
     // 下一拍 EX 入口的 mux 会覆盖这里的值。
@@ -332,7 +337,7 @@ module core_top (
     //
     // ponytail: 停顿压到 load-use 一格。再往前是寄存器堆半拍 tricks、load
     // 提前一拍（MEM 组合旁路）或分支预测，M2 不做。
-    logic id_stall, id_load_use;
+    logic id_load_use;
 
     // load-use：EX 段是本条指令唯一接不住的生产者。mem_read 说明它是 LW；
     // wb_hit 一次判完 valid/wb_en/rd≠0/命中，外面的 uses 门把 x0 与
@@ -345,8 +350,6 @@ module core_top (
                            wb_hit(id_ex.valid, id_ex.wb_en, id_ex.rd,
                                   if_id.instr[24:20])));
 
-    // ID 停顿信号在此收口：02 票起向量发射的记分板 / 队列满停顿也并入这里。
-    assign id_stall = id_load_use;
 
     // ---- EX 级：forwarding 选路 + ALU + 分支 / JAL 决议 + 访存地址计算 ----
     // M2（继承 M1b）的两条 forwarding 路径都在 EX 入口：ALU、分支比较、访存地址与 store data
@@ -493,7 +496,7 @@ module core_top (
             //   - flush（ex_taken）：ID 里的指令在错误路径上，杀死 → bubble；
             //   - stall：ID 里的指令留下继续等，EX 拿到 bubble；
             //   - 正常：把 ID 的译码结果与操作数锁进 ID/EX。
-            if (ex_taken || id_stall) begin
+            if (ex_taken || id_load_use) begin
                 id_ex.valid <= 1'b0;
             end else begin
                 id_ex.valid       <= if_id.valid;
@@ -525,7 +528,7 @@ module core_top (
             if (ex_taken) begin
                 if_id.valid <= 1'b0;
                 pc          <= ex_target;
-            end else if (id_stall) begin
+            end else if (id_load_use) begin
                 // 保持不动
             end else begin
                 if_id.valid <= 1'b1;

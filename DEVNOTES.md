@@ -155,3 +155,35 @@ M1 票 03 完成：`rtl/core_m1.sv` 的 `FORWARD=1` 路径打开 EX/MEM→EX、M
 
 - 之前提交时用了 `caden@users.noreply.github.com`（错误的账号名），GitHub 上不显示为 Caden-1224。以后公开仓库固定用 `Caden-1224 <216401613+Caden-1224@users.noreply.github.com>`；本地 WSL 仓库 git config 已改。
 - 重写历史会改所有 hash；票/笔记里的旧 hash 必须同步替换，否则记录失效。force-push 前用 `git diff <old> <new>` 确认代码树未变。
+
+## 2026-11-28 · M1 票 04：三核周期对比与文档（M1 闭环）
+
+### 里程碑
+
+M1 票 04 完成（承接 02 票 M1a 与 03 票 M1b）：公开仓库新增 `docs/m1-cycle-comparison.md`，M0 补「新口径 N=16」精确断言，三档全量回归复跑；M1 闭环（可仿真、可回归、可讲解、有第一批微架构对比真数据）。WSL 公开仓库提交 `0a463e5`（`M1 04: 三核周期对比文档与 M0 新口径回归`）与 `d496ed3`（`M1 04: 文档审查修正`）。
+
+### 重要数据
+
+- 环境：WSL2 Ubuntu-22.04（Linux 6.6.36.6-microsoft-standard-WSL2+）；Verilator **5.028**、cocotb **1.9.2**、Python **3.10.12**。
+- 最终 clean 回归（2026-11-28）：`make CORE=m0` **15/15 PASS**（1752.02 ns）、`make CORE=m1a` **22/22 PASS**（3660.02 ns）、`make CORE=m1b` **26/26 PASS**（3320.03 ns），0 skip、0 Verilator warning。
+- loop.hex（统一「架构状态首次齐全」口径）：**M0=16 / M1a=42 / M1b=28**；M0 旧口径「进入自环」=17，两个断言并存（`test_loop_state_complete_cycle16` 与 `test_cpi_baseline`）。
+- 气泡账：理想 20 = L16 + 4 拍填充；M1a 停顿 17（首轮等距离 2 的初始化 2 拍 + 每轮 BNE 等 3 拍 × 5），其中终点前 14；冲刷 4 次 taken × 2 = 8；M1a = 20+14+8 = 42，M1b = 20+0+8 = 28，差 **14** = 终点前消除的停顿气泡。
+- VCD 复核：M1a BNE 决议沿 edge **12/20/28/36/44**（末次 not-taken），M1b **7/12/17/22/27**；M1a 全程序 `id_stall` 拍数 **17**，M1b **0**。逐轮写回沿见对比文档 trace 表。
+- 文件 md5：`tb/test_m0.py` `72b9004523e8e496a4510a1b64939085`；`docs/m1-cycle-comparison.md` `a3159fdfa8bc02fac9e32f4813097805`（审查修正后终版）。
+
+### 实现方法
+
+- **双核选档与 FORWARD 参数（沿用 01-03 票）**：`make CORE=m0/m1a/m1b` 三档选核，每档独立 `sim_build/<core>`；M1a/M1b 是同一个 `rtl/core_m1.sv`，由 `FORWARD` 参数（Makefile 的 `-GFORWARD=1`）切换。本票只补 M0 断言与文档，未改 RTL 与选档机制。
+- **M0 新口径测试**：在既有核顶层测试缝新增 `test_loop_state_complete_cycle16`——edge 15 末 x1=5、x2=1（终值未齐），edge 16 末 x1=5、x2=0；原 `test_cpi_baseline` 的 17 拍断言一字不改。
+- **对比文档**：公开仓库 `docs/m1-cycle-comparison.md`，结构沿用 M0 基线文档：基线程序逐行、三档数据表、气泡账、逐轮 trace（写回沿 / BNE 决议沿）、测量环境、复现命令、三点诚实声明。文档不引用私有 tracker 与 AI 脚手架。
+- **逐拍复核**：用 VCD 解出 `if_id` / `id_ex` / `ex_mem` / `mem_wb` 的 valid 与 pc、`id_stall`、`ex_taken`、写回 rd/data；先按已知周期终点（M0=16 / M1a=42 / M1b=28）对齐边沿编号，再核对 BNE 决议沿与停顿拍数。脚本与波形只用于核对，不进入测试断言。
+- **收尾审计**：五级逐级注释与 7 条 `ponytail:`（模块不拆、观测数组耦合、EX 决议、ID 旁路、全停顿底线、无 WB→EX、store data 固定 EX）齐全；RTL 无 debug 端口、无硬件周期计数器；`git ls-files` 仅 README/.gitignore/rtl/tb/docs；`make clean` 后构建产物未入库。
+
+### 踩坑与修复
+
+- **周期口径差 1 拍**：M0 原基线 17 是「进入自环」（含末条 BNE 执行拍），与 M1 的「最后写回生效」口径不同。不静默改旧数：新增 N=16 测试，文档并列讲清两者。
+- **差值不是全部气泡**：M1a 共 17 个停顿，但末条 BNE 的 3 拍不推迟最后一次写回（终值 edge 42 已齐，BNE 到 edge 44 才决议），差值只能是 **14**；文档明确禁止写成「消除全部气泡」。
+- **VCD 边沿编号易错**：直接数 VCD 上升沿会把复位期两拍算进去（trace 比测试口径多 2）。以测试已知终点对齐后再取 BNE 沿，M1a 得 12/20/28/36/44、M1b 得 7/12/17/22/27，与手算一致；停顿计数 17 / 0 也与气泡账吻合。
+- **WSL 包裹命令的变量坑**：`wsl.exe ... bash -lc 'for c in ...; do ... $c ...'` 在 Windows 侧执行时 `$c` 被提前吞掉，导致空 CORE 假跑；回归命令需显式写三档（或落脚本）。
+- **快照同步**：改动的 `tb/test_m0.py` 与新增 `docs/m1-cycle-comparison.md` 复制回私有侧后，9 个关键文件 md5 全量对齐，避免两侧漂移。
+- **M0 基线文档的旧「加速比」表述**：`docs/m0-cycle-baseline.md` 用途声明里曾计划「计算流水线相对 M0 的加速比」，与 spec 的诚实口径冲突。按 04 票「M0 基线文档不改写」的要求保留原文，由 M1 对比文档的诚实口径取代该规划；任何对外表述不得据此宣称对 M0 的加速比。

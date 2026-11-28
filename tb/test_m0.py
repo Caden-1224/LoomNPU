@@ -241,3 +241,28 @@ async def test_cpi_baseline(dut):
     assert int(dut.pc.value) == 20, f"17 周期末 pc={int(dut.pc.value)}，期望 20"
     assert read_reg(dut, 1) == 5
     assert read_reg(dut, 2) == 0
+
+
+@cocotb.test()
+async def test_loop_state_complete_cycle16(dut):
+    """与 M1 同口径的 N=16：架构状态首次齐全的精确周期断言。
+
+    口径：释放复位起数上升沿，到 regs/dmem 首次全部等于期望终值——即最后一条
+    改变架构状态的指令（第 16 条动态指令「第 5 轮 ADDI x2」）的执行拍。
+    M1a/M1b 的 loop 测试用同一口径，三核对比才可比。
+
+    手算轨迹：
+      第 15 周期末：执行完第 15 条（第 5 轮 ADDI x1），x1=5、x2=1（未齐全）。
+      第 16 周期末：执行完第 16 条（ADDI x2,x2,-1），x1=5、x2=0（首次齐全）。
+      第 17 周期末：执行完 BNE（不跳转）进入自环——那是 test_cpi_baseline
+                    的「进入自环」口径 17，两个口径并存、各留证据。
+    """
+    await boot(dut, "loop.hex")
+
+    await run_cycles(dut, 15)
+    assert read_reg(dut, 1) == 5, f"第 15 拍 acc x1={read_reg(dut, 1)}"
+    assert read_reg(dut, 2) == 1, f"第 15 拍 counter x2={read_reg(dut, 2)}，终值未齐"
+
+    await run_cycles(dut, 1)
+    assert read_reg(dut, 1) == 5
+    assert read_reg(dut, 2) == 0

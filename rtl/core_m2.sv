@@ -203,6 +203,11 @@ module core_top (
     rob_t rob_next [0:3];
     logic [2:0] rob_count, rob_count_next;
 
+    // ponytail: 单后端按序完成时 ROB 不会真正重排——完成顺序 = 程序序，
+    // 队头必是最老的指令。M2 的 ROB 是教学件（让「按序退休」看得见）+
+    // M3 / 多执行单元扩展的结构预留。升级路径：后端乱序完成时，「队头
+    // done 才退休」的条件不变，ROB 才真正承担重排；M2 不需要也不实现。
+
     // 后端 FSM：IDLE 无工作、RUN 正在逐 lane 执行队头。lane_cnt 是「本拍
     // 处理第几个 lane」，work 是 128bit 累积寄存器（每拍填一个 32bit 槽）。
     localparam logic B_IDLE = 1'b0;
@@ -614,7 +619,7 @@ module core_top (
     // 里可读、周期可手推。升级路径是多 lane 并行（4 个 dmem 读口 / 拆分
     // work 寄存器）或多执行单元，M2 不做。
 
-    logic        be_pop;       // 后端完成沿：弹出队列 + 结果压入 ROB
+    logic        be_complete;  // 后端完成拍（lane 3）：该拍末沿弹队列 + 压 ROB
     logic        rob_retire;   // ROB 队头 done：退休沿
     logic [1:0]  be_lane;
     logic [7:0]  be_word;
@@ -624,7 +629,7 @@ module core_top (
 
     // 完成沿 = 队头指令的 lane 3 结束。弹出跟完成走而不是跟启动走：
     // 启动拍之后条目还得留着给 lane 1..3 读地址。
-    assign be_pop = (bstate == B_RUN) && (lane_cnt == 2'd3);
+    assign be_complete = (bstate == B_RUN) && (lane_cnt == 2'd3);
 
     // 退休条件：ROB 非空且队头 done。rob_count 门是必需的——rob 数组本身
     // 不复位（省 4 个 135bit 寄存器的复位逻辑），复位后数组里可能残留
@@ -670,7 +675,7 @@ module core_top (
         for (int i = 0; i < 4; i++) begin
             q_next[i] = q[i];
         end
-        if (be_pop) begin
+        if (be_complete) begin
             for (int i = 0; i < 3; i++) begin
                 q_next[i] = q[i + 1];
             end
@@ -678,9 +683,9 @@ module core_top (
         // 压入索引取 2 位：发射预算保证压入时 q_count ≤ 3（q+rob<4），
         // 有弹出时更小，所以 [1:0] 不会截掉有效位。
         if (vec_issue) begin
-            q_next[q_count[1:0] - (be_pop ? 2'd1 : 2'd0)] = id_q_push;
+            q_next[q_count[1:0] - (be_complete ? 2'd1 : 2'd0)] = id_q_push;
         end
-        q_count_next = q_count - (be_pop ? 3'd1 : 3'd0) +
+        q_count_next = q_count - (be_complete ? 3'd1 : 3'd0) +
                        (vec_issue ? 3'd1 : 3'd0);
     end
 
@@ -696,11 +701,11 @@ module core_top (
         end
         // 压入索引同理取 2 位：后端在跑说明队列非空（q≥1），预算不变式
         // q+rob ≤ 4 给出 rob ≤ 3；有退休时更小。
-        if (be_pop) begin
+        if (be_complete) begin
             rob_next[rob_count[1:0] - (rob_retire ? 2'd1 : 2'd0)] = be_rob_push;
         end
         rob_count_next = rob_count - (rob_retire ? 3'd1 : 3'd0) +
-                         (be_pop ? 3'd1 : 3'd0);
+                         (be_complete ? 3'd1 : 3'd0);
     end
 
     // 记分板 next：发射置位、退休清位（is_store 的退休不碰记分板，03 票）。

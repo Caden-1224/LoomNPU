@@ -1,0 +1,601 @@
+"""M2 解耦向量后端核的 cocotb 定向测试。
+
+M2 的标量前端是 M1b 已验证行为的固化（forwarding 恒开、load-use 停 1 拍、
+EX 级分支决议），本文件前 26 项测试与 test_m1b.py 逐字相同：架构期望与精确
+周期数一字不改，是「挂向量后端没有扰动标量前端时序」的强断言。m2 档另有
+test_vregs_reset 验证新增的 vregs 观测数组从确定性零状态出发。
+
+唯一测试缝与 M0/M1 相同：core_top 顶层接口 clk / rst 加上顶层数组
+（regs / imem / dmem / pc；M2 起多一个 vregs）。测试只断言架构状态——
+程序执行后的寄存器堆、数据存储与精确周期数；forwarding mux、interlock、
+bubble、flush 都是内部实现，只用波形看。
+
+周期口径（spec 锁死）：释放复位起数上升沿，到 regs/dmem 首次全部等于期望
+终值——即最后一条「改变架构状态」的指令其写回生效沿。每个测试先跑 N-1 拍
+确认终值尚未齐全，再跑 1 拍确认齐全（两边夹逼，防「跑够预算碰巧对」）。
+周期推导逐条写在 docstring 里，均为手工计算，不依赖 ISS。
+
+驱动与观测的 helper 在 common.py（四个核共用），换核只改 Makefile 的 CORE。
+本票（M2 01）只声明 vregs 并接入复位，尚无向量写逻辑，故 vregs 恒为 0；
+02 票起退休写回才让这个数组真正承载架构状态。
+"""
+
+import cocotb
+
+from common import boot_fresh as boot
+from common import check_dmem, check_regs, do_reset, read_reg, run_cycles
+
+
+# ---------------------------------------------------------------------------
+# A. 复用 02 票的全部 fixture（架构期望不变，周期预算按 forwarding 重推）
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_smoke(dut):
+    """ADDI x1,x0,42 + JAL 自环（smoke.hex）：x1=42、x0=0。
+
+    周期推导：d1 第 1 拍进 IF，无依赖，第 5 拍在 WB 写回；d2 是 JAL 自环，
+    比 d1 年轻，不影响 d1。N = 1 + 4 = 5（与 M1a 相同）。
+    """
+    await boot(dut, "smoke.hex")
+
+    await run_cycles(dut, 4)
+    assert read_reg(dut, 1) == 0, "第 4 拍 x1 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {0: 0, 1: 42})
+
+
+@cocotb.test()
+async def test_arith_logic_imm(dut):
+    """算术/逻辑/立即数定向测试（arith.hex，逐行期望见 hex/README.md）。
+
+    周期推导：全部依赖由 forwarding 接住，没有 load-use。d4 SUB 的 x1 来自 d1
+    （距离 3），由 MEM/WB→ID 旁路在 ID 锁存时取到新值，零停顿；d13 SLT
+    的 x12 来自 d12（距离 1），EX/MEM→EX forwarding，零停顿。d13 在 edge17
+    写 x13=1；d14 在 edge18 写 x14=0，与初值相同，不改变架构状态。
+    按「状态首次齐全」口径 N = 13 + 4 = 17（M1a 为 23）。
+    """
+    await boot(dut, "arith.hex")
+
+    await run_cycles(dut, 16)
+    assert read_reg(dut, 13) == 0, "第 16 拍 x13 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {
+        1: 20, 2: 12, 3: 32, 4: 0xFFFFFFF8,
+        5: 4, 6: 28, 7: 24, 8: 0, 9: 1,
+        10: 0x12345000, 11: 0xFFFFFFFF, 12: 1, 13: 1, 14: 0,
+    })
+
+
+@cocotb.test()
+async def test_x0_write_discard(dut):
+    """x0 写丢弃（x0.hex）：I-type 与 R-type 各写一次，regs[0] 恒 0。
+
+    周期推导：d2 写 x2=3 在 edge6 让架构状态首次齐全，N = 2 + 4 = 6。
+    d3/d4 对 x0 的写在 edge7/edge8 被写守卫丢弃；额外跑到 edge10 再复核
+    一次，证明两条 x0 写都没有副作用。x0 不参与冒险，没有停顿。
+    """
+    await boot(dut, "x0.hex")
+
+    await run_cycles(dut, 5)
+    assert read_reg(dut, 2) == 0, "第 5 拍 x2 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {0: 0, 1: 7, 2: 3})
+
+    await run_cycles(dut, 4)  # 跑到 edge10，覆盖两次 x0 写回尝试
+    check_regs(dut, {0: 0, 1: 7, 2: 3})
+
+
+@cocotb.test()
+async def test_reset_initial_state(dut):
+    """复位后确定性初始状态，且复位后的第一拍没有残影 writeback。
+
+    先跑 12 拍让 arith.hex 的非零状态落地，再复位：pc=0、regs 全 0；
+    随后第一拍（edge1）只允许取指，不允许任何 pipeline register 的旧内容
+    写回——再查一遍 regs 全 0，pc 前进到 4。
+    """
+    await boot(dut, "arith.hex")
+    await run_cycles(dut, 12)
+    assert read_reg(dut, 1) == 20, "复位前应已执行程序"
+
+    await do_reset(dut)
+    assert int(dut.pc.value) == 0, "复位后 pc 必须为 0"
+    for i in range(32):
+        assert read_reg(dut, i) == 0, f"复位后 x{i} 必须为 0"
+
+    await run_cycles(dut, 1)
+    for i in range(32):
+        assert read_reg(dut, i) == 0, f"复位后第一拍不应有残影写回（x{i}）"
+    assert int(dut.pc.value) == 4, "复位后第一拍取指，pc 应前进到 4"
+
+
+@cocotb.test()
+async def test_raw_dependency_chain(dut):
+    """背靠背 RAW 依赖链（raw.hex）：全部 forwarding，零停顿。
+
+    周期推导：d1→d2→d3→d4 三对距离 1 的依赖分别由 EX/MEM→EX 接住；
+    d4 写 x3=9 在 edge8。N = 4 + 4 = 8（M1a 为 17）。
+    """
+    await boot(dut, "raw.hex")
+
+    await run_cycles(dut, 7)
+    assert read_reg(dut, 3) == 0, "第 7 拍 x3 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 3, 2: 6, 3: 9})
+
+
+@cocotb.test()
+async def test_lw_sw_roundtrip(dut):
+    """LW/SW 往返（lwsw.hex）：dmem[4]=42、x3=42，imem 不被改写。
+
+    周期推导：d3 SW 的 x1（距离 2）与 x2（距离 1）都由 forwarding 接住，dmem[4]
+    在 edge6 写入；d4 LW 的地址 x2 来自 d2（距离 2），MEM/WB→EX forwarding；
+    x3 在 edge8 写回。N = 4 + 4 = 8（M1a 为 11）。
+    """
+    await boot(dut, "lwsw.hex")
+
+    await run_cycles(dut, 7)
+    assert read_reg(dut, 3) == 0, "第 7 拍 x3 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 42})
+    check_dmem(dut, {4: 42})
+    # Harvard 独立性：SW 只写 dmem，不能碰到同一字索引的指令 ROM。
+    # imem[4] 是 PC=16 的 JAL 指令 0000006F；若共享存储会被 42 覆盖。
+    assert int(dut.imem[4].value) == 0x0000006F, "SW 不应改写指令 ROM"
+
+
+@cocotb.test()
+async def test_lw_sw_multiple_words(dut):
+    """多字往返（lwsw_multi.hex）：索引 0 / 2 / 100 互不串位。
+
+    周期推导：三个 SW 的数据/地址依赖与三条 LW 的地址依赖都由 forwarding 接住，
+    无停顿。最后写回的 d12（LW x9）在 edge16 生效。N = 12 + 4 = 16
+    （M1a 为 25）。
+    """
+    await boot(dut, "lwsw_multi.hex")
+
+    await run_cycles(dut, 15)
+    assert read_reg(dut, 9) == 0, "第 15 拍 x9 不应已写回"
+    await run_cycles(dut, 1)
+    check_dmem(dut, {0: 11, 100: 22, 2: 33})
+    check_regs(dut, {7: 11, 8: 22, 9: 33})
+
+
+@cocotb.test()
+async def test_lw_negative_offset(dut):
+    """负偏移 LW（lwsw_neg.hex）：x3=20，LW x4,-4(x3) 读回 dmem[4]=77。
+
+    周期推导：d3 SW 的 x2（距离 1）由 forwarding 接住；d5 LW 的 x3 来自 d4
+    （距离 1），EX/MEM→EX forwarding，x4 在 edge9 写回。N = 5 + 4 = 9（M1a 为 15）。
+    """
+    await boot(dut, "lwsw_neg.hex")
+
+    await run_cycles(dut, 8)
+    assert read_reg(dut, 4) == 0, "第 8 拍 x4 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {4: 77})
+    check_dmem(dut, {4: 77})
+
+
+@cocotb.test()
+async def test_sw_does_not_write_register(dut):
+    """SW 无写回副作用（sw_nowrite.hex）：x16 保持 99，dmem[4]=5。
+
+    周期推导：d4 SW 的 x2 来自 d3（距离 1），EX/MEM→EX forwarding，零停顿；
+    SW 在 MEM 级写 dmem，dmem[4] 在 edge7 生效（比同序号寄存器写回早一拍）。
+    N = 7（M1a 为 10）。
+    """
+    await boot(dut, "sw_nowrite.hex")
+
+    await run_cycles(dut, 6)
+    assert int(dut.dmem[4].value) == 0, "第 6 拍 dmem[4] 不应已写入"
+    await run_cycles(dut, 1)
+    assert read_reg(dut, 16) == 99, f"SW 误写 x16={read_reg(dut, 16)}"
+    check_regs(dut, {1: 5, 2: 0})
+    check_dmem(dut, {4: 5})
+
+
+@cocotb.test()
+async def test_beq_taken_and_not_taken(dut):
+    """BEQ 两方向（beq.hex）：相等 +8 跳过 x3=111；不等顺序执行到 x7=777。
+
+    周期推导：d3 BEQ 的 x1/x2 全由 forwarding 接住，零停顿，EX 在 edge4 决议
+    taken，edge5 冲刷（+2）；目标从 edge6 重新取指。第二次 BEQ 的 x6 来自
+    前一条 ADDI（距离 1），forwarding 后不 taken、零惩罚。d8 ADDI x7 在 edge14
+    写回。N = 8 + 4 + 2 = 14（M1a 为 20）。
+    """
+    await boot(dut, "beq.hex")
+
+    await run_cycles(dut, 13)
+    assert read_reg(dut, 7) == 0, "第 13 拍 x7 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 0, 4: 222, 5: 5, 6: 6, 7: 777})
+
+
+@cocotb.test()
+async def test_bne_taken_and_not_taken(dut):
+    """BNE 两方向（bne.hex）：不等 +8 跳过 x3=111；相等顺序执行到 x5=555。
+
+    周期推导：d3 BNE 的 x1/x2 由 forwarding 接住，零停顿，EX 在 edge4 决议
+    taken，edge5 冲刷（+2）；目标从 edge6 取指。第二次 BNE（x1,x1）
+    不 taken；d6 ADDI x5 在 edge12 写回。N = 6 + 4 + 2 = 12（M1a 为 15）。
+    """
+    await boot(dut, "bne.hex")
+
+    await run_cycles(dut, 11)
+    assert read_reg(dut, 5) == 0, "第 11 拍 x5 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 0, 4: 222, 5: 555})
+
+
+@cocotb.test()
+async def test_jal_link_value(dut):
+    """JAL 链接值 = PC+4（jal_link.hex）：PC=4 的 JAL x2,+8 写 x2=8。
+
+    周期推导：JAL 的链接值走正常写回路径，edge6 写 x2=8；JAL 在 edge4
+    冲刷（+2）并跳到 PC=12，目标自环不再改架构状态。N = 2 + 4 = 6
+    （与 M1a 相同）。
+    """
+    await boot(dut, "jal_link.hex")
+
+    await run_cycles(dut, 5)
+    assert read_reg(dut, 2) == 0, "第 5 拍 x2 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 0, 2: 8})
+
+
+@cocotb.test()
+async def test_loop_accumulate(dut):
+    """循环累加（loop.hex）：5 轮后 x1=5、x2=0；M1b 精确周期 N=28。
+
+    周期推导（终点 = 最后写回指令，第 16 条动态指令「第 5 轮 ADDI x2」）：
+      理想 = 16 + 4 = 20；
+      每条依赖都由 forwarding 接住，没有数据停顿；
+      4 次 taken BNE × 2 = 8 拍冲刷惩罚（第 5 次不 taken）。
+      N = 20 + 8 = 28。
+    对账：M1a = 42，差 14 = 终点前消除的 14 个停顿气泡（M1a 共 17 个，
+    末条 BNE 的 3 个在终点之后，不计入）。
+    之后自环 JAL 只反复冲刷、不再写回，跑 10 拍复核架构状态不变（排空）。
+    """
+    await boot(dut, "loop.hex")
+
+    await run_cycles(dut, 27)
+    assert read_reg(dut, 2) == 1, "第 27 拍 x2 还是第 4 轮的值"
+    assert read_reg(dut, 1) == 5
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 5, 2: 0})
+
+    await run_cycles(dut, 10)  # 排空：自环不再产生写回
+    check_regs(dut, {1: 5, 2: 0})
+
+
+# ---------------------------------------------------------------------------
+# B. 02 票新增的 hazard/flush fixture：M1b 下只剩 load-use 与冲刷
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_raw_distance2(dut):
+    """RAW 距离 2（raw_d2.hex）：生产者与消费者隔 1 条无关指令，零停顿。
+
+    PC=0  ADDI x1,x0,7
+    PC=4  ADDI x2,x0,0   （无关）
+    PC=8  ADD  x3,x1,x1  （消费者，距生产者 2）
+
+    周期推导：d3 在 EX 时 d1 已在 MEM/WB，由 MEM/WB→EX forwarding 取 x1=7；
+    d3 在 edge7 写回 x3=14。N = 3 + 4 = 7（M1a 为 9）。
+    """
+    await boot(dut, "raw_d2.hex")
+
+    await run_cycles(dut, 6)
+    assert read_reg(dut, 3) == 0, "第 6 拍 x3 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 14})
+
+
+@cocotb.test()
+async def test_raw_distance3(dut):
+    """RAW 距离 3（raw_d3.hex）：生产者在 MEM/WB，ID 旁路接住，零停顿。
+
+    PC=0  ADDI x1,x0,7
+    PC=4  ADDI x2,x0,0
+    PC=8  ADDI x4,x0,1
+    PC=12 ADD  x3,x1,x1  （消费者，距生产者 3）
+
+    周期推导：d4 在 ID 那一拍生产者在 MEM/WB；下一拍消费者进 EX 时生产者
+    已离开流水线，EX 入口两条 forwarding 路径都接不到，改由 ID 的 MEM/WB→ID 旁路
+    在锁存时取 x1=7。d4 在 edge8 写回 x3=14。N = 4 + 4 = 8（M1a 为 9：
+    M1a 在这里停 1 拍，M1b 用旁路消掉）。
+    """
+    await boot(dut, "raw_d3.hex")
+
+    await run_cycles(dut, 7)
+    assert read_reg(dut, 3) == 0, "第 7 拍 x3 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 14})
+
+
+@cocotb.test()
+async def test_load_use(dut):
+    """load-use（load_use.hex）：LW 结果被紧跟的 ADD 消费，停 1 拍。
+
+    PC=0  ADDI x1,x0,42
+    PC=4  ADDI x2,x0,64
+    PC=8  SW   x1,0(x2)   -> dmem[16]=42
+    PC=12 LW   x3,0(x2)   -> x3=42
+    PC=16 ADD  x4,x3,x0   （LW 结果距离 1）
+
+    周期推导：d3 SW 的数据/地址依赖由 forwarding 接住；d4 LW 无冒险，edge8 写 x3；
+    d5 ADD 在 ID 命中 EX 段的 LW（id_load_use），停 1 拍，等 d4 进 MEM/WB
+    后由 MEM/WB→EX forwarding 接住，edge10 写 x4=42。N = 5 + 4 + 1 = 10
+    （M1a 为 15）。
+    """
+    await boot(dut, "load_use.hex")
+
+    await run_cycles(dut, 9)
+    assert read_reg(dut, 4) == 0, "第 9 拍 x4 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 42, 4: 42})
+    check_dmem(dut, {16: 42})
+
+
+@cocotb.test()
+async def test_branch_operand_dep_taken(dut):
+    """分支操作数依赖 + taken（branch_dep.hex）：先 forwarding、再比较。
+
+    程序见 tb/hex/README.md：PC=8 的 BEQ x1,x2 目标 PC=16，PC=12 被跳过。
+
+    周期推导：d3 BEQ 的 x1/x2 分别来自 d1（距离 2）与 d2（距离 1），
+    forwarding 后零停顿；EX 在 edge4 决议 taken，edge5 冲刷（+2）。目标从 edge6
+    取指，实际执行第 4 条（取指槽位 d5）在 edge10 写回 x4=222。
+    N = 4 + 4 + 2 = 10（M1a 为 13）。
+    """
+    await boot(dut, "branch_dep.hex")
+
+    await run_cycles(dut, 9)
+    assert read_reg(dut, 4) == 0, "第 9 拍 x4 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 0, 4: 222})
+
+
+@cocotb.test()
+async def test_branch_operand_dep_not_taken(dut):
+    """分支操作数依赖 + not-taken（branch_dep_nt.hex）：不跳则顺序执行。
+
+    PC=4 改为 ADDI x2,x0,6，BEQ x1,x2,+8 不成立：PC=12 与 PC=16 都执行。
+
+    周期推导：d3 BEQ 依赖 forwarding、零停顿，EX 在 edge4 判定不 taken、零冲刷；
+    d4 ADDI x3 在 edge8、d5 ADDI x4 在 edge9 写回。N = 5 + 4 = 9
+    （M1a 为 12）。
+    """
+    await boot(dut, "branch_dep_nt.hex")
+
+    await run_cycles(dut, 8)
+    assert read_reg(dut, 4) == 0, "第 8 拍 x4 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 111, 4: 222})
+
+
+@cocotb.test()
+async def test_sw_store_data_dep(dut):
+    """SW 存储数据依赖（sw_data_dep.hex）：store data 来自前一条指令。
+
+    PC=0  ADDI x2,x0,16  （地址）
+    PC=4  ADDI x1,x0,42  （store data，距离 1）
+    PC=8  SW   x1,0(x2)  -> dmem[4]=42
+    PC=12 LW   x3,0(x2)  -> x3=42
+    PC=16 JAL  x0,0
+
+    周期推导：d3 SW 的 x1 来自 d2（距离 1），EX 入口 forwarding 后随 EX/MEM 带到
+    MEM，edge6 写 dmem[4]；d4 LW 的 x2 来自 d1（距离 3），ID 旁路接住，
+    x3 在 edge8 写回。N = 4 + 4 = 8（M1a 为 11）。
+    """
+    await boot(dut, "sw_data_dep.hex")
+
+    await run_cycles(dut, 7)
+    assert read_reg(dut, 3) == 0, "第 7 拍 x3 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 42})
+    check_dmem(dut, {4: 42})
+
+
+@cocotb.test()
+async def test_jal_link_dep(dut):
+    """JAL 链接值被后续指令消费（jal_link_dep.hex）。
+
+    PC=0  JAL x2,+8       -> x2=4（链接值 0+4），跳到 PC=8
+    PC=4  ADDI x1,x0,99   -> 被跳过
+    PC=8  ADD x3,x2,x0    （消费链接值）
+    PC=12 JAL x0,0
+
+    周期推导：JAL 在 EX 决议 taken，edge3 冲刷（+2），目标从 edge4 取指；
+    目标在 ID 那一拍 JAL 已在 MEM/WB，MEM/WB→ID 旁路取 x2=4，零停顿。
+    x3 在 edge8 写回。N = 2 + 4 + 2 = 8（M1a 为 9：M1a 的 1 拍停顿被
+    旁路消掉）。
+    """
+    await boot(dut, "jal_link_dep.hex")
+
+    await run_cycles(dut, 7)
+    assert read_reg(dut, 3) == 0, "第 7 拍 x3 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 0, 3: 4})
+
+
+@cocotb.test()
+async def test_flush_kills_side_effects(dut):
+    """flush 副作用探针（flush_probe.hex）：错误路径不得写寄存器或 dmem。
+
+    程序见 tb/hex/README.md：PC=8 的 BEQ x1,x2 目标 PC=20，跳过 PC=12/16；
+    错误路径是一条 ADDI x3 与一条 SW，目标是 ADDI x4。SW 故意存 x1=1：
+    存被杀的 x3 即使漏杀也写 0，架构上看不出差别。
+
+    周期推导：d3 BEQ 由 forwarding 接住、零停顿，EX 在 edge4 决议 taken，edge5
+    冲刷（+2），ID 与 IF 里的两条错误路径指令被杀死；目标从 edge6 取指，
+    实际执行第 4 条在 edge10 写回 x4=222。N = 4 + 4 + 2 = 10（M1a 为 13）。
+    """
+    await boot(dut, "flush_probe.hex")
+
+    await run_cycles(dut, 9)
+    assert read_reg(dut, 4) == 0, "第 9 拍 x4 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 1, 2: 1, 3: 0, 4: 222})
+    assert int(dut.dmem[0].value) == 0, "错误路径的 SW 不得写 dmem"
+
+
+@cocotb.test()
+async def test_x0_source_no_stall(dut):
+    """x0 作为源寄存器不触发停顿/forwarding（x0_nostall.hex）。
+
+    PC=0  ADDI x0,x0,99   （写 x0 被丢弃）
+    PC=4  ADD  x1,x0,x0   （读 x0）
+    PC=8  ADDI x2,x0,7    （读 x0，让「无停顿」在架构状态上可见）
+    PC=12 JAL  x0,0
+
+    说明：本 fixture 比 02 票文字多一条 ADDI x2——若只写 x1=0，早写晚写
+    架构状态都一样，精确周期断言没有观测量。x2=7 让停顿与否可区分。
+    周期推导：x0 不参与冒险，三条都无停顿，d3 在 edge7 写回 x2=7。
+    N = 3 + 4 = 7（与 M1a 相同；若误把 x0 写者当生产者触发停顿，N 会变大）。
+    """
+    await boot(dut, "x0_nostall.hex")
+
+    await run_cycles(dut, 6)
+    assert read_reg(dut, 2) == 0, "第 6 拍 x2 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {0: 0, 1: 0, 2: 7})
+
+
+# ---------------------------------------------------------------------------
+# C. M1b 新增定向 fixture：forwarding 优先级、两条路径与 load-use 三形态
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_forwarding_priority(dut):
+    """forwarding newest-first（fwd_priority.hex）：连续两条写同一 rd，取新值。
+
+    PC=0  ADDI x1,x0,1
+    PC=4  ADDI x1,x0,2   （覆盖前一条）
+    PC=8  ADD  x2,x1,x0
+
+    周期推导：d3 在 EX 时，d2（值 2）在 EX/MEM、d1（值 1）在 MEM/WB，
+    两条路径同时命中 x1；EX/MEM 更年轻，必须取 2。零停顿，d3 在 edge7
+    写回 x2=2。N = 3 + 4 = 7（若优先级反了会拿到 1）。
+    """
+    await boot(dut, "fwd_priority.hex")
+
+    await run_cycles(dut, 6)
+    assert read_reg(dut, 2) == 0, "第 6 拍 x2 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 2, 2: 2})
+
+
+@cocotb.test()
+async def test_forwarding_memwb_path(dut):
+    """MEM/WB→EX 路径单独生效（fwd_d2.hex）：距离 2，零停顿。
+
+    PC=0  ADDI x1,x0,9
+    PC=4  ADDI x2,x0,1   （无关，保证消费者只依赖距离 2 的生产者）
+    PC=8  ADD  x3,x1,x1
+
+    周期推导：d3 在 EX 时 d1 在 MEM/WB，由 MEM/WB→EX forwarding 取 x1=9；
+    d3 在 edge7 写回 x3=18。N = 3 + 4 = 7。
+    """
+    await boot(dut, "fwd_d2.hex")
+
+    await run_cycles(dut, 6)
+    assert read_reg(dut, 3) == 0, "第 6 拍 x3 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 18})
+
+
+@cocotb.test()
+async def test_load_use_store_data(dut):
+    """load-use（LW→SW 存储数据）+ 两字往返（lw_sw.hex）。
+
+    PC=0  ADDI x1,x0,42
+    PC=4  ADDI x2,x0,16      （基址）
+    PC=8  SW   x1,0(x2)      -> dmem[4]=42
+    PC=12 LW   x3,0(x2)      -> x3=42
+    PC=16 SW   x3,4(x2)      （store data 紧跟 LW，停 1 拍）-> dmem[5]=42
+    PC=20 LW   x4,4(x2)      -> x4=42
+    PC=24 JAL  x0,0
+
+    周期推导：d3 SW 的依赖由 forwarding 接住，edge6 写 dmem[4]；d4 LW 在 edge8
+    写 x3；d5 SW 在 ID 命中 EX 段的 LW，停 1 拍后由 MEM/WB→EX forwarding 拿到
+    x3=42，edge9 写 dmem[5]；d6 LW 的地址 x2 已写回，MEM 级读到新值，
+    edge11 写 x4=42。N = 6 + 4 + 1 = 11（无那 1 拍会是 10）。
+    """
+    await boot(dut, "lw_sw.hex")
+
+    await run_cycles(dut, 10)
+    assert read_reg(dut, 4) == 0, "第 10 拍 x4 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 42, 4: 42})
+    check_dmem(dut, {4: 42, 5: 42})
+
+
+@cocotb.test()
+async def test_load_use_branch(dut):
+    """load-use（LW→分支比较）+ taken flush（lw_branch.hex）。
+
+    PC=0  ADDI x1,x0,42
+    PC=4  ADDI x2,x0,16
+    PC=8  SW   x1,0(x2)      -> dmem[4]=42
+    PC=12 LW   x3,0(x2)      -> x3=42
+    PC=16 BEQ  x3,x1,+8      （比较紧跟 LW，停 1 拍；taken，跳到 PC=24）
+    PC=20 ADDI x5,x0,111     （错误路径探针，必须为 0）
+    PC=24 ADDI x4,x0,222     （目标）
+    PC=28 JAL  x0,0
+
+    周期推导：d4 LW 在 edge8 写 x3；d5 BEQ 在 ID 命中 EX 段的 LW，停 1 拍，
+    等 d4 进 MEM/WB 后由 forwarding 拿到 x3=42 再比较；EX 在 edge8 决议 taken，
+    edge8 的冲刷沿杀死 IF/ID 与 ID/EX 里的错误路径指令（目标在下一拍重新
+    取指）；目标 ADDI x4 在 edge13 写回。N = 6 + 4 + 1 + 2 = 13。
+    """
+    await boot(dut, "lw_branch.hex")
+
+    await run_cycles(dut, 12)
+    assert read_reg(dut, 4) == 0, "第 12 拍 x4 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {3: 42, 4: 222, 5: 0})
+    check_dmem(dut, {4: 42})
+
+
+# ---------------------------------------------------------------------------
+# D. M2 新增观测：vregs 复位契约
+# ---------------------------------------------------------------------------
+
+def check_vregs_zero(dut, when):
+    """断言向量寄存器堆 v0-v7 全零（本票尚无向量写逻辑，复位是唯一写入口）。"""
+    for v in range(8):
+        got = int(dut.vregs[v].value)
+        assert got == 0, f"{when} v{v}={got:#034x}, want 0"
+
+
+@cocotb.test()
+async def test_vregs_reset(dut):
+    """复位清 vregs 且无残影：跑完 arith.hex 后复位，vregs/regs/pc 全清，再跑仍正确。
+
+    程序用 arith.hex（不碰 dmem，复用 A 组期望）：先跑 12 拍让 x1=20 等
+    非零状态落地，证明复位确实清掉了东西；do_reset 检查 pc=0、regs 全 0、
+    vregs 全 0；随后重跑同一程序，按 test_arith_logic_imm 的 17 拍口径复核
+    架构终值——复位没有留下残影（imem 未被复位清掉，程序仍可执行）。
+    """
+    await boot(dut, "arith.hex")
+    await run_cycles(dut, 12)
+    assert read_reg(dut, 1) == 20, "复位前应已执行程序"
+
+    await do_reset(dut)
+    assert int(dut.pc.value) == 0, "复位后 pc 必须为 0"
+    for i in range(32):
+        assert read_reg(dut, i) == 0, f"复位后 x{i} 必须为 0"
+    check_vregs_zero(dut, "复位后")
+
+    # 复位后 imem 仍在，重跑同一程序应到达与 test_arith_logic_imm 相同的终值。
+    await run_cycles(dut, 16)
+    assert read_reg(dut, 13) == 0, "重跑第 16 拍 x13 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {
+        1: 20, 2: 12, 3: 32, 4: 0xFFFFFFF8,
+        5: 4, 6: 28, 7: 24, 8: 0, 9: 1,
+        10: 0x12345000, 11: 0xFFFFFFFF, 12: 1, 13: 1, 14: 0,
+    })
+    check_vregs_zero(dut, "重跑后")

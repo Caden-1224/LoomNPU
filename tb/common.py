@@ -1,8 +1,8 @@
-"""M0 / M1 三个核共用的 cocotb helper。
+"""M0 / M1 / M2 四个核共用的 cocotb helper。
 
-三个测试文件的启动时钟、载入 hex、复位、数周期、读寄存器完全相同；复制三份必然
+四个测试文件的启动时钟、载入 hex、复位、数周期、读寄存器完全相同；复制三份必然
 漂移，而这里的相位坑（RisingEdge 之后要 ReadOnly 才能读到非阻塞更新的结果）
-只要有一份写错，就会伪装成 RTL bug。所以一处实现、三处导入。
+只要有一份写错，就会伪装成 RTL bug。所以一处实现、四处导入。
 
 唯一测试缝仍是核顶层接口（clk / rst + 顶层存储数组）。
 """
@@ -80,3 +80,10 @@ def check_dmem(dut, expected):
     for idx, want in expected.items():
         got = int(dut.dmem[idx].value)
         assert got == want, f"dmem[{idx}]={got:#010x}, want {want:#010x}"
+
+
+def check_vregs(dut, expected):
+    """按 {vreg 号: 期望 128bit 值} 断言向量寄存器堆。"""
+    for idx, want in expected.items():
+        got = int(dut.vregs[idx].value)
+        assert got == want, f"v{idx}={got:#034x}, want {want:#034x}"

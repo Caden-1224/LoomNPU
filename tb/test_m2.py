@@ -16,19 +16,26 @@ bubble、flush 都是内部实现，只用波形看。
 周期推导逐条写在 docstring 里，均为手工计算，不依赖 ISS。
 
 驱动与观测的 helper 在 common.py（四个核共用），换核只改 Makefile 的 CORE。
-本票（M2 01）只声明 vregs 并接入复位，尚无向量写逻辑，故 vregs 恒为 0；
-M2 02 票起退休写回才让这个数组真正承载架构状态。
+M2 02 票起 vregs 由退休（retire）路径真正写回：VLE32 从 dmem 读 4 个连续字，
+经指令队列 → 逐 lane 后端 → ROB 按序退休进 vregs。
 
 复制 test_m1b.py 是票面锁定的刻意近路：26 项必须与 M1b 逐字一致，才能充当
 「前端时序未被向量逻辑扰动」的强断言；天花板是 fixture 或期望修正要两处同步，
 升级路径是抽共享测试模块。文中沿用 M1b 原文的「02 票」均指 M1 阶段的 02 票
-（M1a 流水线），不是 M2 02 票。
+（M1a 流水线），不是 M2 02 票；M2 的向量测试集中在本文件 D 节。
 """
 
 import cocotb
 
 from common import boot_fresh as boot
-from common import check_dmem, check_regs, do_reset, read_reg, run_cycles
+from common import (
+    check_dmem,
+    check_regs,
+    check_vregs,
+    do_reset,
+    read_reg,
+    run_cycles,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -565,42 +572,137 @@ async def test_load_use_branch(dut):
 
 
 # ---------------------------------------------------------------------------
-# D. M2 新增观测：vregs 复位契约
+# D. M2 02 票：VLE32 定向（指令队列 / 记分板 / ROB 全链路）与向量状态复位
 # ---------------------------------------------------------------------------
 
-def check_vregs_zero(dut, when):
-    """断言向量寄存器堆 v0-v7 全零（本票尚无向量写逻辑，复位是唯一写入口）。"""
-    for v in range(8):
-        got = int(dut.vregs[v].value)
-        assert got == 0, f"{when} v{v}={got:#034x}, want 0"
+@cocotb.test()
+async def test_vle_basic(dut):
+    """VLE32 单条（vle_basic.hex）：4 个连续字进 vregs[1]，前端照常前进。
+
+    dmem 预置 [0..3] = {1,2,3,4}（cocotb 直写，程序里不出现访存）：
+      PC=0  0000008B  VLE32 v1, 0(x0)
+      PC=4  0000006F  JAL x0, 0
+
+    逐拍推导（发射沿到退休沿 = 5 拍）：
+      c1 VLE 在 IF；c2 在 ID，无冒险，组合判定发射；
+      e2 队列压入 + scoreboard[1] 置位，ID/EX 注 bubble；pc/IF-ID 照常前进
+      c3 后端 B_IDLE 看到队头，lane0 组合读 dmem[0]=1，e3 锁进 work
+      c4 lane1 dmem[1]=2；c5 lane2；c6 lane3 dmem[3]=4
+      e6 完整 128bit（work_next，含 lane3）压入 ROB + 队列弹出
+      c7 ROB 队头 done → e7 写 vregs[1] 并清 scoreboard[1]
+    JAL 在 e4 taken 自环，只反复冲刷，不改架构状态。
+    N = 7：跑 6 拍 vregs[1] 仍为 0（e6 只压 ROB），第 7 拍终值齐全。
+    """
+    await boot(dut, "vle_basic.hex")
+    for i, v in enumerate([1, 2, 3, 4]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 6)
+    check_vregs(dut, {1: 0})
+    await run_cycles(dut, 1)
+    check_vregs(dut, {
+        0: 0, 1: 0x00000004000000030000000200000001,
+        2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_dmem(dut, {0: 1, 1: 2, 2: 3, 3: 4})
+
+
+@cocotb.test()
+async def test_vle_offset(dut):
+    """VLE32 偏移 + 标量基址冒险（vle_offset.hex）：基址来自 ADDI，ID 停 2 拍。
+
+    dmem 预置 [6..9] = {10,20,30,40}；程序：
+      PC=0  01000093  ADDI x1, x0, 16
+      PC=4  0080810B  VLE32 v2, 8(x1)   （字索引 (16+8)>>2 = 6）
+      PC=8  0000006F  JAL x0, 0
+
+    逐拍推导：
+      ADDI：c1 IF / c2 ID / c3 EX / c4 MEM / e5 WB（x1=16）
+      VLE ：c2 IF；c3 ID 时 ADDI 在 ID/EX → vec_addr_hazard 停 1，e3 冻结
+            c4 ID 时 ADDI 在 EX/MEM → 再停 1，e4 冻结
+            c5 ID 时 ADDI 在 MEM/WB，ID 旁路取 x1=16，算字索引 6；
+            记分板/预算均无冲突 → e5 发射并置 scoreboard[2]
+      lanes c6–c9；e9 ROB 压入 + 队列弹出；e10 退休写 vregs[2]
+    x1 在 e5 写回（与发射同沿）。N = 10：跑 9 拍 vregs[2] 仍 0，第 10 拍齐。
+    """
+    await boot(dut, "vle_offset.hex")
+    for i, v in enumerate([10, 20, 30, 40]):
+        dut.dmem[6 + i].value = v
+
+    await run_cycles(dut, 9)
+    check_vregs(dut, {2: 0})
+    await run_cycles(dut, 1)
+    check_vregs(dut, {
+        0: 0, 1: 0,
+        2: 0x000000280000001E000000140000000A,
+        3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_regs(dut, {1: 16})
+    check_dmem(dut, {6: 10, 7: 20, 8: 30, 9: 40})
+
+
+@cocotb.test()
+async def test_vle_two(dut):
+    """两条 VLE32 背靠背（vle_two.hex）：第二条在第一条执行期间就已入队。
+
+    dmem 预置 [0..3]={1,2,3,4}、[4..7]={5,6,7,8}；程序：
+      PC=0  0000008B  VLE32 v1, 0(x0)
+      PC=4  0100010B  VLE32 v2, 16(x0)
+      PC=8  0000006F  JAL x0, 0
+
+    逐拍推导：
+      VLE1：c1 IF / c2 ID / e2 发射（队列 1 条、置 sb[1]）
+      VLE2：c2 IF / c3 ID，vd=2 未占用、预算 1<4、rs1=x0 无冒险
+            → e3 发射（队列 2 条、置 sb[2]）——第一条还在执行，队列已 2 条
+      后端：VLE1 lanes c3–c6（e6 ROB 压入 + 弹出）；VLE2 紧接着 lanes c7–c10
+            （e10 ROB 压入 + 弹出）。单执行单元按序，第二条排队等待。
+      退休：VLE1 e7 写 vregs[1]；VLE2 e11 写 vregs[2]。
+    N = 11：跑 10 拍 vregs[1] 已齐、vregs[2] 仍 0，第 11 拍全齐。
+    """
+    await boot(dut, "vle_two.hex")
+    for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 10)
+    check_vregs(dut, {1: 0x00000004000000030000000200000001, 2: 0})
+    await run_cycles(dut, 1)
+    check_vregs(dut, {
+        0: 0, 1: 0x00000004000000030000000200000001,
+        2: 0x00000008000000070000000600000005,
+        3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_dmem(dut, {0: 1, 4: 5, 7: 8})
 
 
 @cocotb.test()
 async def test_vregs_reset(dut):
-    """复位清 vregs 且无残影：跑完 arith.hex 后复位，vregs/regs/pc 全清，再跑仍正确。
+    """向量状态复位无残影：vle_basic 跑完 → 复位 → 全清 → 重跑同拍数。
 
-    程序用 arith.hex（不碰 dmem，复用 A 组期望）：先跑 12 拍让 x1=20 等
-    非零状态落地，证明复位确实清掉了东西；do_reset 检查 pc=0、regs 全 0、
-    vregs 全 0；随后重跑同一程序，按 test_arith_logic_imm 的 17 拍口径复核
-    架构终值——复位没有留下残影（imem 未被复位清掉，程序仍可执行）。
+    dmem 预置 [0..3]={1,2,3,4}。第一遍按 test_vle_basic 的 N=7 口径验证
+    vregs[1] 已写；do_reset 后断言 pc=0、regs 全 0、vregs 全 0（同沿复位
+    队列/记分板/ROB 计数与后端 FSM）。再跑一遍同一程序，仍按 6/7 拍两边
+    夹逼：若 scoreboard[1] 未清，第二条 VLE 会永久停在发射口；若队列/ROB
+    计数残留，会出现幽灵条目——两种故障都会让 7 拍断言失败。
     """
-    await boot(dut, "arith.hex")
-    await run_cycles(dut, 12)
-    assert read_reg(dut, 1) == 20, "复位前应已执行程序"
+    await boot(dut, "vle_basic.hex")
+    for i, v in enumerate([1, 2, 3, 4]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 7)
+    check_vregs(dut, {1: 0x00000004000000030000000200000001})
 
     await do_reset(dut)
     assert int(dut.pc.value) == 0, "复位后 pc 必须为 0"
-    for i in range(32):
-        assert read_reg(dut, i) == 0, f"复位后 x{i} 必须为 0"
-    check_vregs_zero(dut, "复位后")
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_vregs(dut, {v: 0 for v in range(8)})
 
-    # 复位后 imem 仍在，重跑同一程序应到达与 test_arith_logic_imm 相同的终值。
-    await run_cycles(dut, 16)
-    assert read_reg(dut, 13) == 0, "重跑第 16 拍 x13 不应已写回"
+    # 复位不清 imem/dmem，同一程序应逐拍重演。
+    await run_cycles(dut, 6)
+    check_vregs(dut, {1: 0})
     await run_cycles(dut, 1)
-    check_regs(dut, {
-        1: 20, 2: 12, 3: 32, 4: 0xFFFFFFF8,
-        5: 4, 6: 28, 7: 24, 8: 0, 9: 1,
-        10: 0x12345000, 11: 0xFFFFFFFF, 12: 1, 13: 1, 14: 0,
+    check_vregs(dut, {
+        0: 0, 1: 0x00000004000000030000000200000001,
+        2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
     })
-    check_vregs_zero(dut, "重跑后")

@@ -257,3 +257,35 @@ M2 第一票完成：`make CORE=m2` 选档上线，M2 核骨架（M1b 标量前�
 
 - **wsl.exe --cd 报错**：本会话 `wsl.exe -d Ubuntu-22.04 --cd /home/caden/work/LoomNPU` 报 `Wsl/ERROR_PATH_NOT_FOUND`，而该路径实际存在；改用 `-- bash -lc 'cd /home/caden/work/LoomNPU && ...'` 正常。后续沿用后一种写法。
 - **mode 漂移**：Windows 侧编辑 `tb/Makefile` 后 mode 755→644；提交前 `chmod 755` 恢复，commit 无 mode 变更。
+
+## 2026-11-28 · M2 票 02 完成（VLE32 + 队列/记分板/ROB/后端 FSM）
+
+### 里程碑
+
+M2 第二票完成：第一条自定义向量指令 VLE32 走通「ID 发射 → 指令队列 → 逐 lane 后端 → ROB 按序退休 → vregs」全链路，标量前端在向量执行期间照常前进。公开仓库两次 commit（均未推送）：`23e8936`（`M2 02: VLE32 解耦通路（队列/记分板/ROB/后端 FSM）与 30 项回归`）、`39dab4d`（`M2 02: 审查修复（ROB ponytail 标注、完成沿命名）`）；7 个改动文件同步回私有侧且 md5 对齐。
+
+### 重要数据（实跑）
+
+- 工具：Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12。
+- 四档回归（各一条显式命令，0 fail / 0 skip）：m0 **15/15**、m1a **22/22**、m1b **26/26**、m2 **30/30**。
+- m2 = 26 项 M1b 测试逐字复用 + 3 项新 VLE32 测试（vle_basic / vle_offset / vle_two）+ `test_vregs_reset` 改写为向量版；票面「27+4」按清单计实际 30（净增 3，reset 为改写）。
+- 精确周期全部命中参考值、无需校准：vle_basic **N=7**、vle_offset **N=10**（基址冒险停 2 拍）、vle_two **N=11**；标量 `loop.hex` 仍 28。
+- m2 clean build（`rm -rf sim_build/m2`）无 Verilator warning / error。
+- 波形（vle_two VCD 逐沿）：e2/e3 后 q_count=2、scoreboard=0b110；VLE1 lane_cnt 1→2→3、完成沿 e6、退休沿 e7；VLE2 e7 起 lane0→3、e10 完成、e11 退休；向量执行期间 pc 按 JAL 自环 8→12→16→8 前进。
+
+### 实现方法
+
+- ID 级：custom-0 + funct3=000 译码 VLE32（其余 funct3 当未知空操作）；向量地址在 ID 用旁路后的 rs1 计算，字索引取和地址 [9:2]。
+- 发射：`vec_issue = id_is_vec && !id_stall && !ex_taken`（冲刷优先）；发射拍只给 ID/EX 注 bubble，pc/IF-ID 正常前进。停顿三条件：scoreboard[vd]、合并预算 q+rob≥4、基址冒险（id_ex/ex_mem 全停顿，距离 3 走 ID 旁路）。
+- 队列/ROB：深度 4 移位阵列，同一 always_comb 生成 next 阵列（先弹出移位、再尾部追加），同一沿弹出+压入+退休安全。
+- 后端：B_IDLE/B_RUN 单执行单元，lane 0 在启动拍、lane_cnt 1→3；lane 3 完成沿用 `work_next`（含本拍 lane）压 ROB 并弹队列；ROB 队头 done 下一沿退休写 vregs、清记分板。
+- 复位：pc/regs/vregs/valid + q_count/rob_count/scoreboard/bstate/lane_cnt/work；q/rob 数组不复位，用计数门挡幽灵条目。
+- 同步 md5（审查修复后终态）：core_m2.sv `41882a17…`、common.py `fac9906a…`、test_m2.py `9c580c46…`、hex README `bac001ba…`、vle_basic.hex `cb00feff…`、vle_offset.hex `bc33cbaa…`、vle_two.hex `80721b3b…`（完整值见票面 Comments）。
+- code-review 双轴：Standards 1 项代码硬违规（ROB 缺 ponytail）+ 收尾件（Comments/DEVNOTES/快照，已闭环）+ 6 项判断项；Spec 1 项缺失（同一 ROB ponytail）+ 测试计数口径说明，无 scope creep、无功能错误。采纳：补 ROB ponytail、`be_pop`→`be_complete`、common.py「复制三份」→「四份」；不采纳并有据记录：q/rob next 同形、测试显式零映射、id_is_vec 双门、预留字段。修复后四档全绿（30/15/22/26）。
+
+### 踩坑与修复
+
+- **Verilator WIDTHTRUNC 当错误**：`(id_rs1_v + id_imm_i) >> 2` 赋 8bit 触发 32→8 截断警告；先落 32bit 和地址 wire，再取 `[9:2]`。`q_next[q_count - ...]` 的 3bit 索引对 `[0:3]` 数组也触发 WARN；压入索引显式取 `[1:0]`（发射预算保证不丢位）。
+- **括号表达式位选非法**：Verilator 5.028 对 `(a + b)[9:2]` 报 syntax error，必须落中间 wire。
+- **VCD 时间戳混合沿末状态与当拍组合值**：核对完成/退休沿时以 q_count/rob_count 跨沿变化为准（be_complete 为当拍组合值，真正弹出在该沿末），避免误读为「弹出晚一拍」。
+- **Windows 编辑 mode 漂移**：经 UNC 编辑后 rtl/tb 文件 755→644（新 hex 也为 644），提交前 `chmod 755` 恢复；README.md 仓库约定 644，保持。

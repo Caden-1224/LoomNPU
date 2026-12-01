@@ -1,6 +1,6 @@
 # LoomNPU
 
-**借鉴解耦思想的 RISC-V 标量核 + 精简向量单元（建设中）**
+**以 Google 开源 Coral NPU 为参考架构的 RISC-V 标量核 + 向量加速单元与裸机软件栈（建设中）**
 
 ![ISA](https://img.shields.io/badge/ISA-RV32I-blue?style=flat-square)
 ![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
@@ -8,13 +8,17 @@
 ![Tests](https://img.shields.io/badge/cocotb-63%20tests-green?style=flat-square)
 ![Milestone](https://img.shields.io/badge/milestone-M1-success?style=flat-square)
 
-从一条指令一个周期开始，用每一步都能仿真验证的方式，走到解耦向量后端：
+从一条指令一个周期开始，用每一步都能仿真验证的方式，走到发射-执行分离向量后端：
 
-> **M0 单周期 → M1 五级流水线 → M2 解耦向量后端 → M3 NPU 式命令流**
+> **M0 单周期 → M1 五级流水线 → M2 发射-执行分离向量后端 → M3 NPU 式命令流**
 
 每个里程碑都有可复现的 cocotb 回归、精确周期断言与中文原理注释；所有周期数都是
 Verilator 实跑数据，不写频率、功耗、面积结论。本项目是个人学习性的简化实现，
 不是 Coral NPU 的复现或分支。
+
+> **第一参考架构：Google 开源 Coral NPU（`google-coral/coralnpu`，Apache-2.0）。**
+> 吸收其发射-执行分离组织（指令队列 + 记分板 + ROB）与配置化多档思想；
+> M3 命令流形态参考 ARM Ethos-U / NVIDIA NVDLA。
 
 ## 当前进度
 
@@ -22,7 +26,7 @@ Verilator 实跑数据，不写频率、功耗、面积结论。本项目是个�
 | --- | --- | --- | --- |
 | **M0** | 单周期 RV32I 子集核（13 条指令） | ✅ 完成 | 15 个 cocotb 测试，CPI = 1.0 |
 | **M1** | 五级流水线：M1a 全停顿 / M1b forwarding | ✅ 完成 | 63 个测试全绿，三核周期对比落盘 |
-| **M2** | 解耦向量后端（指令队列 + 记分板 + 按序退休） | 规划中 | — |
+| **M2** | 发射-执行分离向量后端（指令队列 + 记分板 + 按序退休） | 进行中（01/02 完成，30/30） | — |
 | **M3** | NPU 式命令流（描述符 + 硬件状态机） | 规划中 | — |
 
 ## 微架构一览
@@ -114,7 +118,7 @@ docs/
 
 ## 路线图
 
-- **M2 · 解耦向量后端**：指令队列 + 记分板 + 按序退休；标量前端发射后继续取指，
+- **M2 · 发射-执行分离向量后端**：指令队列 + 记分板 + 按序退休；标量前端发射后继续取指，
   不等待向量指令完成。
 - **M3 · NPU 式命令流**：运行时提交描述符，硬件状态机自主完成整层计算，复用向量
   MAC 通路。
@@ -124,8 +128,14 @@ docs/
 - [M1 三核周期对比](docs/m1-cycle-comparison.md)
 - [hex 测试程序逐行说明](tb/hex/README.md)
 
+## 设计参考
+
+- 第一参考架构：Google 开源 Coral NPU（Apache-2.0）——发射-执行分离、指令队列 + 记分板 + ROB、配置化多档、小容量片上存储
+- M3 命令流形态参考：ARM Ethos-U / NVIDIA NVDLA（Apache-2.0）
+- 真实 NPU 驱动阅读参考：Rockchip RKNPU
+
 ## 边界声明
 
-- 个人学习项目，借鉴 Google Coral NPU 的解耦思想，不是其复现、分支或背书项目。
+- 个人学习项目，以 Google 开源 Coral NPU 为参考架构，吸收其发射-执行分离思想，不是其复现、分支或背书项目。
 - 只报告 Verilator 仿真周期数，不包含频率、功耗、面积等上板指标。
 - 指令集为 RV32I 子集（13 条），不含中断、异常、CSR、JALR 与移位指令。

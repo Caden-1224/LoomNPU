@@ -17,12 +17,15 @@ bubble、flush 都是内部实现，只用波形看。
 
 驱动与观测的 helper 在 common.py（四个核共用），换核只改 Makefile 的 CORE。
 M2 02 票起 vregs 由退休（retire）路径真正写回：VLE32 从 dmem 读 4 个连续字，
-经指令队列 → 逐 lane 后端 → ROB 按序退休进 vregs。
+经指令队列 → 逐 lane 后端 → ROB 按序退休进 vregs。M2 03 票起 VSE32 把向量
+lane 写进 dmem（存储退休不写 vregs），标量与向量访存经双向 memory barrier
+保持 dmem 程序序。
 
 复制 test_m1b.py 是票面锁定的刻意近路：26 项必须与 M1b 逐字一致，才能充当
 「前端时序未被向量逻辑扰动」的强断言；天花板是 fixture 或期望修正要两处同步，
 升级路径是抽共享测试模块。文中沿用 M1b 原文的「02 票」均指 M1 阶段的 02 票
-（M1a 流水线），不是 M2 02 票；M2 的向量测试集中在本文件 D 节。
+（M1a 流水线），不是 M2 02 票；M2 的向量测试集中在本文件 D/E 节（D 为 02 票
+VLE32，E 为 03 票 VSE32 与双向 memory barrier）。
 """
 
 import cocotb
@@ -674,6 +677,166 @@ async def test_vle_two(dut):
     })
     check_regs(dut, {i: 0 for i in range(32)})
     check_dmem(dut, {0: 1, 4: 5, 7: 8})
+
+
+# ---------------------------------------------------------------------------
+# E. M2 03 票：VSE32 向量存储与双向 memory barrier（dmem 程序序）
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_vse_basic(dut):
+    """VSE32 单条（vse_basic.hex）：v4 的 4 个 lane 写进 dmem[8..11]。
+
+    目的寄存器用 v4 而不是票面的 v1：VSE 是 S-type 布局，若地址误用 I-type
+    立即数，rs2（向量源号）会混进偏移——v1 的 +1 字节在字对齐下不跨字，
+    看不出错；v4 的 +4 会把字索引抬到 9，必然暴露。这是本测试的构造保证。
+
+    dmem 预置 [0..3]={5,6,7,8}，目标区 [8..11]=0：
+      PC=0  0000020B  VLE32 v4, 0(x0)
+      PC=4  0240100B  VSE32 v4, 32(x0)   （字索引 32>>2 = 8）
+      PC=8  0000006F  JAL x0, 0
+
+    逐拍推导：
+      VLE：c1 IF / c2 ID / e2 发射（sb[4] 置位、pending=1）
+      VSE：c2 IF / c3 ID；vd 无（存储），查源 sb[v4]=1 → 停 c3–c7
+           （e7 VLE 退休清 sb[4]，c8 才看到 0）→ e8 发射（pending=1）
+      后端：VLE lanes c3–c6、e7 退休；VSE lanes c9–c12：
+            lane0 在 IDLE 启动拍 c9 写 dmem[8]（e9），lane1/2/3 在
+            c10/c11/c12 写 dmem[9]/[10]/[11]（e10/e11/e12）
+      e12 结果（is_store，result=0）压 ROB、队列弹出；e13 退休（不写 vregs）
+    **周期口径陷阱：N = 最后一个 lane 的 dmem 写沿 e12，不是退休沿 e13**
+    ——e11 时 dmem[11] 仍为 0，e12 四个字齐全。N = 12。
+    """
+    await boot(dut, "vse_basic.hex")
+    for i, v in enumerate([5, 6, 7, 8]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 11)
+    check_dmem(dut, {8: 5, 9: 6, 10: 7})
+    assert int(dut.dmem[11].value) == 0, "第 11 拍 dmem[11] 不应已写入"
+    await run_cycles(dut, 1)
+    check_dmem(dut, {0: 5, 1: 6, 2: 7, 3: 8, 8: 5, 9: 6, 10: 7, 11: 8})
+    check_vregs(dut, {
+        0: 0, 1: 0, 2: 0, 3: 0,
+        4: 0x00000008000000070000000600000005,
+        5: 0, 6: 0, 7: 0,
+    })
+    check_regs(dut, {i: 0 for i in range(32)})
+
+
+@cocotb.test()
+async def test_barrier_scalar_after_vec(dut):
+    """标量 SW 不得越过更早的向量访存（barrier_scalar_after_vec.hex）。
+
+    预置 dmem[0..3]={1,2,3,4}、[4..7]={5,6,7,8}、[8..11]={7,7,7,7}；程序：
+      PC=0  06300093  ADDI x1, x0, 99
+      PC=4  0000008B  VLE32 v1, 0(x0)
+      PC=8  0100010B  VLE32 v2, 16(x0)
+      PC=12 0200018B  VLE32 v3, 32(x0)
+      PC=16 02102023  SW x1, 32(x0)   （与 VLE3 同址，安全值）
+      PC=20 0000006F  JAL x0, 0
+
+    逐拍推导：
+      ADDI：c1 IF / e5 WB（x1=99）
+      VLE1/2/3：IF c2/c3/c4，ID c3/c4/c5，依次发射 e3/e4/e5
+                （pending 1→2→3）
+      后端：VLE1 lanes c4–c7、退休 e8；VLE2 lanes c8–c11、退休 e12；
+            VLE3 lanes c12–c15、退休 e16（pending 3→2→1→0，e16 清零）
+      SW：c5 IF / c6 ID 起被 id_mem_barrier 停住（pending≠0；e16 清 0、
+          c17 才看到）→ e17 发射 / EX c18 / MEM c19，dmem[8]=99 写 e19
+      N = 19（票面参考 18 少算了 ADDI 占掉的第一拍，以实跑校准）。
+    **无 barrier 必错的推导**：SW 不停则 ID c6 / EX c7 / MEM c8，dmem[8]=99
+    写 e8；VLE3 的 lane0 在 c12 读 dmem[8] 得 99 → v3 lane0=99 ≠ 7，断言
+    失败。目标地址故意选在第三条 VLE 的范围（不是第一条），让 SW 的自然
+    写沿早于向量读沿——这是「去掉 barrier 必红」的构造保证。
+    """
+    await boot(dut, "barrier_scalar_after_vec.hex")
+    for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 7, 7, 7, 7]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 18)
+    check_vregs(dut, {
+        1: 0x00000004000000030000000200000001,
+        2: 0x00000008000000070000000600000005,
+        3: 0x00000007000000070000000700000007,
+    })
+    assert int(dut.dmem[8].value) == 7, "第 18 拍 SW 不应已写 dmem[8]"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 99})
+    check_dmem(dut, {8: 99, 9: 7, 10: 7, 11: 7})
+
+
+@cocotb.test()
+async def test_barrier_vec_after_scalar(dut):
+    """向量 VLE 不得越过仍在飞的标量 SW（barrier_vec_after_scalar.hex）。
+
+    dmem 全零（boot 先清空）；程序：
+      PC=0  03700093  ADDI x1, x0, 55
+      PC=4  00102023  SW x1, 0(x0)     （dmem[0]=55）
+      PC=8  0000008B  VLE32 v1, 0(x0)  （与 SW 同址）
+      PC=12 0000006F  JAL x0, 0
+
+    逐拍推导：
+      ADDI：c1 IF / c2 ID / c3 EX / c4 MEM / e5 WB（x1=55）
+      SW：c2 IF / c3 ID（store data 距离 1，EX forwarding）/ EX c4 / MEM c5，
+          dmem[0]=55 写 e5
+      VLE：c3 IF / c4 ID，记分板/预算/基址都无冲突 → e4 发射（pending=1）
+      后端：c5 想启动，门看到 ex_mem 里是 SW（mem_write）→ 在 B_IDLE 等；
+            c6 ex_mem 已是 bubble → lane0 组合读 dmem[0]=55（e5 已写）；
+            lanes c6–c9，e9 压 ROB，e10 退休写 v1
+      N = 10：跑 9 拍 vregs[1] 仍 0，第 10 拍齐。
+    **无门必错的推导**：后端 c5 起步则 lane0 在 c5 组合读 dmem[0]，而 SW 的
+    写在 e5（c5 末）才生效 → 读到 0，v1 lane0=0 ≠ 55，断言失败。
+    """
+    await boot(dut, "barrier_vec_after_scalar.hex")
+
+    await run_cycles(dut, 9)
+    check_vregs(dut, {1: 0})
+    await run_cycles(dut, 1)
+    check_vregs(dut, {
+        0: 0, 1: 0x00000000000000000000000000000037,
+        2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_regs(dut, {1: 55})
+    check_dmem(dut, {0: 55})
+
+
+@cocotb.test()
+async def test_barrier_lw_after_vse(dut):
+    """标量 LW 必须读到更早 VSE 写入的值（barrier_lw_after_vse.hex）。
+
+    父 spec US20 的「VSE 后 LW 同址」探针：证明标量读方向也等向量访存退休，
+    并覆盖 VSE 退休时的 pending 递减（is_mem）。
+
+    预置 dmem[0..3]={11,22,33,44}；程序：
+      PC=0  0000008B  VLE32 v1, 0(x0)     （v1 = 11,22,33,44）
+      PC=4  0210100B  VSE32 v1, 32(x0)    （dmem[8..11] = 11,22,33,44）
+      PC=8  02C02103  LW x2, 44(x0)       （读 lane3 的地址 dmem[11]）
+      PC=12 0000006F  JAL x0, 0
+
+    逐拍推导：
+      VLE：c1 IF / c2 ID / e2 发射（sb[1]、pending=1）；lanes c3–c6；e7 退休
+      VSE：c2 IF / c3 ID 起查源 sb[1] 停 c3–c7 → e8 发射（pending=1）
+      LW ：c3 IF，前端随 VSE 停顿冻结到 e8；c9 进 ID，pending≠0 →
+           id_mem_barrier 停 c9–c13（e13 VSE 退休清 pending，c14 才看到 0）
+           → e14 发射 / EX c15 / MEM c16 读 dmem[11]=44（VSE lane3 在 e12
+           已写）→ x2 写回 e17
+      N = 17：跑 16 拍 x2 仍 0，第 17 拍 44。
+    **无 barrier 必错的推导**：LW 不停则 e9 发射 / EX c10 / MEM c11 读
+    dmem[11]，而 VSE lane3 的写在 e12 才生效 → 读到 0，x2=0 ≠ 44。
+    目标选最后一个 lane 的地址，让 LW 的自然读沿早于向量写沿。
+    """
+    await boot(dut, "barrier_lw_after_vse.hex")
+    for i, v in enumerate([11, 22, 33, 44]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 16)
+    check_regs(dut, {2: 0})
+    await run_cycles(dut, 1)
+    check_regs(dut, {2: 44})
+    check_dmem(dut, {0: 11, 1: 22, 2: 33, 3: 44,
+                     8: 11, 9: 22, 10: 33, 11: 44})
+    check_vregs(dut, {1: 0x0000002C00000021000000160000000B})
 
 
 @cocotb.test()

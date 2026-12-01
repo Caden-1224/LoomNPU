@@ -310,3 +310,30 @@ M2 第二票完成：第一条自定义向量指令 VLE32 走通「ID 发射 →
 
 - WSL 公开仓库 README 无法通过 Windows edit 直接写（UNC 权限 EIO），改用 WSL 内 Python 脚本按精确字符串替换；替换前检查原文匹配，替换后人工核对首尾。
 
+## 2026-12-01 · M2 03：VSE32 与双向 memory barrier
+
+### 里程碑
+
+M2 第三票（03）：m2 核支持第二条自定义向量指令 VSE32，并让标量访存与向量访存按程序序访问 dmem（双向 memory barrier）。`make CORE=m2` 34/34 全绿，m0/m1a/m1b 三档回归不动。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- `make CORE=m2` clean build：**34/34 PASS，0 fail / 0 skip**（02 票 30 项 + 本票 4 项新增）；无 Verilator warning。
+- 冻结基线：m0 **15/15**、m1a **22/22**、m1b **26/26**，0 fail / 0 skip；loop.hex 仍 28 拍。
+- 新周期：vse_basic **N=12**（最后 lane 的 dmem 写沿，不是退休沿 e13）；barrier_scalar_after_vec **N=19**（票面参考 18 少算 ADDI 占掉的首拍，实跑校准）；barrier_vec_after_scalar **N=10**；barrier_lw_after_vse **N=17**（父 spec US20 的 VSE→LW 方向，补 id_mem_read 与 VSE 退休 pending 递减的覆盖）。
+- 波形核对（dump.vcd 逐沿）：barrier_vec_after_scalar 在 c5 后端 B_IDLE 等待（q_count=1、be_start=0，SW 尚在 EX/MEM），c6 门开启动 lane0；barrier_scalar_after_vec 的 SW 从 c6 起在 ID 冻结（pc 停在 20 不前进），pending_vec_mem 3→2→1→0 分别在 VLE1/2/3 的退休沿 e8/e12/e16 递减，e16 清零后 c17 放行、e17 发射。
+
+### 实现方法
+
+- VSE32 译码：custom-0 + funct3=001；VLE 用 I-type 立即数、VSE 用 S-type（id_imm_s）；队列条目 vs2 = instr[22:20]；VSE 无目的寄存器（不置记分板，退休 is_store 条目不写 vregs）。
+- 后端逐 lane：VSE 在 lane 组合把 vregs 源 lane 写 dmem（时序写，与标量 SW 并入同一 always_ff 写口，互斥由 barrier 保证）；lane 0 在 IDLE 启动沿写，N 口径是最后 lane 写沿。
+- ROB 增 is_mem；pending_vec_mem（3bit）发射 +1、退休 -1；标量 LW/SW 在 ID 见 pending≠0 即停；后端启动门只查 id_ex/ex_mem 的标量访存，不查 if_id（防死锁）。
+- 测试：vse_basic 故意用 v4 目的寄存器——地址若误用 I-type 立即数，rs2=4 会把字索引抬到 9，测试必红（已实跑验证红→绿）。
+
+### 踩坑与修复
+
+- 票面两条带 32 字节偏移的 S-type 指令字（`0010100B` / `00112023`）漏了 imm[5]→bit25（0x02000000）；按汇编语义修正为 `0210100B` / `02102023`，否则 SW 写到 dmem[1]、VSE 写到 dmem[0]，两个保序探针都失效。
+- 地址解码复用 id_imm_i 的 bug：VSE 是 S-type，[24:20] 是 rs2，会混进偏移；vs=0–3 时为 +0..+3 字节、字对齐下不跨字，原 v1 测试碰巧通过；v4 暴露。改为 `id_is_vse ? id_imm_s : id_imm_i`。
+- 票面 barrier_scalar_after_vec 的 N=18 少算了 ADDI 占掉的第一拍（VLE 实际 e3/e4/e5 发射），实跑 19，按票面「以实跑校准」回写推导。
+- 初版 VLE v4 指令字手算成 `0000028B`（vd=5），红测试失败原因一度混淆；改为 `0000020B` 后红绿判定正确。
+

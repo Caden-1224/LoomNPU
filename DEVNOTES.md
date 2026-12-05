@@ -337,3 +337,38 @@ M2 第三票（03）：m2 核支持第二条自定义向量指令 VSE32，并让
 - 票面 barrier_scalar_after_vec 的 N=18 少算了 ADDI 占掉的第一拍（VLE 实际 e3/e4/e5 发射），实跑 19，按票面「以实跑校准」回写推导。
 - 初版 VLE v4 指令字手算成 `0000028B`（vd=5），红测试失败原因一度混淆；改为 `0000020B` 后红绿判定正确。
 
+## 2026-12-05 · M2 04 完成（VMAC / VXOR + RAW/WAW 记分板定向）
+
+### 里程碑
+
+M2 第四票（04）完成：m2 核补齐 VMAC（vd[i] += vs1[i]*vs2[i]，M3 命令流复用目标）与 VXOR（vd[i] = vs1[i]^vs2[i]，清零惯用法）；记分板的 RAW（两源）与 WAW（目的）停顿被 5 项定向测试卡死。`make CORE=m2` 39/39 全绿，三档标量基线不动。公开仓库 commit `18800c9`（未推送）；Windows 快照 md5 与 WSL 终态一致。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- m2 clean build：**39/39 PASS，0 fail / 0 skip，无 Verilator warning**（03 票 34 项 + 本票 5 项）。
+- 冻结基线：m0 **15/15**、m1a **22/22**、m1b **26/26**，0 fail / 0 skip。
+- 实测 N 与票面参考全部一致、无需校准：vmac_single **26**、vxor_zero **18**、vmac_raw_chain **24**、waw_probe **18**；补充探针 vmac_source_order **32**。
+- 波形核对（vmac_raw_chain VCD 逐沿）：scoreboard bit1 e2 置 / e7 清（VXOR）、e8 置 / e13 清（VMAC1）、e14 置 / e19 清（VMAC2）；后端 lane_cnt 1→2→3；work 累积 VMAC1 = 1/2/3/4、VMAC2 = 2/4/6/8；pending_vec_mem 从 e20 起为 1。
+- md5（终态，Windows 快照同值）：`core_m2.sv` `0d5452c4…`、`test_m2.py` `e3f7185c…`、`tb/hex/README.md` `b595205f…`；5 个新 hex 与公开 README 的完整清单见票面 Comments。
+
+### 实现方法
+
+- 译码：custom-0 funct3=010（VMAC）/011（VXOR）；id_vs1 取 [17:15]、id_vs2 取 [22:20]、id_vd 取 [9:7]（各低 3 位）。标量侧 uses_rs1/uses_rs2=0；vec_addr_hazard 加 id_uses_rs1 门，防止把向量号当标量寄存器号误停顿。
+- 记分板：VMAC/VXOR 查 `scoreboard[vs1]||scoreboard[vs2]||scoreboard[vd]`；发射置 vd 位、退休清位；VSE 无目的不置位。VLE 查 vd、VSE 查 vs2 维持原规则。
+- 后端：work_next 按 op 分派。VMAC 启动拍（IDLE）先把整 128bit work 初始化成 vregs[vd] 再覆写 lane0；RUN 拍每 lane 用 work 槽位 + 32bit 乘积。VXOR 全 lane 覆写、无需初值。乘法用 be_mul_a/be_mul_b/be_mul_prod 显式 32bit 中间量（回绕是 ISA 语义）。VMAC/VXOR 不访存，不进 pending、不受 barrier 门约束。
+- 测试：票面 4 项（vmac_single / vxor_zero / vmac_raw_chain / waw_probe）+ 1 项源覆盖探针 vmac_source_order。补充项构造：VMAC1 的最后退休依赖放 vs2、VMAC2 放 vs1；漏查时提前发射，后端 lane0 的组合读恰在生产者退休沿之前，值必错。
+- 票面勘误（实跑/审查确认）：vmac_single PC=16 VSE 字 `0030180B`→`0230180B`（补 imm[5]→bit25）；waw_probe PC=4 VLE 字 `0100010B`→`0100008B`（原编码 vd=2，不构成 WAW）。
+
+### 踩坑与修复
+
+- **票面 waw_probe 指令字 vd 错**：实跑 dmem[8]=1——VSE 存的是第一条 VLE 的 v1，而票面第二条 VLE 编码的是 v2。逐字段重算后改 `0100008B`；教训是先怀疑 fixture 的约束（vd/imm 字段），再怀疑 RTL。
+- **覆盖缺口（code-review Spec 轴发现）**：票面 4 项里 VMAC 停顿都由「最后退休的生产者」决定，只查 vd 的变异体能通过全部 38 项。补 vmac_source_order（N=32）让 vs1/vs2 各自成为最晚者；漏查在值上暴露，而不是只差周期。
+- **乘法写法**：初版先落 64bit 中间量再取低 32 位，审查指出比票面提示多一层；改为直接 32bit 中间量后 clean build 仍无 width warning。
+- **Windows shell 的 $ 展开**：`wsl.exe -lc '...'` 里的 `$c`/`$f` 偶发被外层展开为空，循环变量失效；改为无变量、逐条显式命令。VCD 解析脚本改用 Write 落盘（`.scratch/wave_m2.py`）再执行，避免 heredoc 被 `$` 展开。
+- **mode 漂移**：新增 hex 与既有 fixture 一致 `chmod 755`；`tb/hex/README.md` 保持 644。
+
+### code-review 双轴
+
+- Standards：采纳 `be_vd_val` 命名（与 be_vs1_val/be_vs2_val 同形）与 32bit 乘法简化；不采纳 op 分派五处合并（五处为不同关注点，显式逐 op 条件可读性高，03 票有同类先例）与 default 分支删除（always_comb 防 latch，VSE 也走该分支）。
+- Spec：确认两处指令字勘误正确、RTL 无行为错误；发现并补齐 vs1/vs2 覆盖缺口（38→39 项）；vxor_zero 的 dmem[4..7] 哨兵属测试可观测性补强（终值期望不变，docstring/README 已注明）。
+

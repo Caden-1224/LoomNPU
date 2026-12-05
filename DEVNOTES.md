@@ -376,7 +376,7 @@ M2 第四票（04）完成：m2 核补齐 VMAC（vd[i] += vs1[i]*vs2[i]，M3 命
 
 ### 里程碑
 
-M2 第五票（05）完成：四块硬骨头的定向证明——发射预算满（q_count+rob_count==4）、taken 冲刷杀死未发射向量指令、dot-product kernel（mac_loop）端到端、以及解耦重叠探针（标量被向量 lane 窗口掩盖）。`make CORE=m2` **44/44** 全绿（04 票 39 项 + 本票 4 项 + 合并预算补充 1 项），三档标量基线不动。本票零 RTL 改动。
+M2 第五票（05）完成：四块硬骨头的定向证明——发射预算满（q_count+rob_count==4）、taken 冲刷杀死未发射向量指令、dot-product kernel（mac_loop）端到端、以及解耦重叠探针（标量被向量 lane 窗口掩盖）。`make CORE=m2` **44/44** 全绿（04 票 39 项 + 本票 4 项 + 合并预算补充 1 项），三档标量基线不动。本票零 RTL 改动。WSL commit `197e195`；2026-12-05 用户确认后推送 `origin/main` = `197e195`（`18800c9..197e195`）。Windows 快照与 WSL 终态 md5 一致。
 
 ### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
 

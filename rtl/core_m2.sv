@@ -22,9 +22,11 @@
 // 解耦的关键在发射：向量指令进队列的那一拍，ID/EX 只注入一个 bubble，
 // pc 与 IF/ID 照常前进，后面的标量指令继续在五级里走。向量结果先压 ROB，
 // 排到队头才写 vregs；记分板让后续向量指令在 ID 等这个写回。03 票起支持
-// VLE32（funct3=000）与 VSE32（funct3=001）；VMAC/VXOR 从 04 票起。VSE 的
-// 退休不写 vregs、不碰记分板（is_store 条目只弹 ROB），并随双向 barrier
-// 与标量访存保持 dmem 程序序。
+// VLE32（funct3=000）与 VSE32（funct3=001），04 票补齐 VMAC（010）与
+// VXOR（011）——四条指令共用同一队列/ROB/记分板通路。VSE 的退休不写
+// vregs、不碰记分板（is_store 条目只弹 ROB），并随双向 barrier 与标量
+// 访存保持 dmem 程序序；VMAC/VXOR 是纯计算，不访存、与标量完全重叠，
+// 但依赖链上的向量指令仍按记分板在 ID 串行（04 票 RAW/WAW 探针量化）。
 //
 // 标量前端仍是五级流水，相邻指令在不同级重叠执行，同一时刻最多五条在飞：
 //
@@ -171,15 +173,16 @@ module core_top (
     //     一拍处理一个 lane；lane 3 完成的同一沿把结果压入 ROB、弹出队列。
 
     // 队列条目：op + 寄存器编号 + 字地址。op 直接存 funct3 编码：
-    // 000 = VLE32、001 = VSE32（02/03 票）；010/011 预留给 04 票的
-    // VMAC/VXOR（编码同 funct3）。vs1 字段就位但暂无指令使用。
-    localparam logic [2:0] OP_VLE = 3'd0;
-    localparam logic [2:0] OP_VSE = 3'd1;
+    // 000 = VLE32、001 = VSE32（02/03 票）、010 = VMAC、011 = VXOR（04 票）。
+    localparam logic [2:0] OP_VLE  = 3'd0;
+    localparam logic [2:0] OP_VSE  = 3'd1;
+    localparam logic [2:0] OP_VMAC = 3'd2;
+    localparam logic [2:0] OP_VXOR = 3'd3;
 
     typedef struct packed {
-        logic [2:0] op;        // 向量操作码 = funct3（VLE=0，VSE=1）
+        logic [2:0] op;        // 向量操作码 = funct3
         logic [2:0] vd;        // 目的向量寄存器号（低 3 位；VSE 无目的）
-        logic [2:0] vs1;       // 源号字段就位，04 票 VMAC 使用
+        logic [2:0] vs1;       // 第一源（VMAC/VXOR 使用）
         logic [2:0] vs2;       // 第二源；VSE 的存储数据源
         logic [7:0] addr_word; // ID 级算好的 dmem 字索引（低 8 位）
     } vec_q_t;
@@ -269,23 +272,28 @@ module core_top (
     logic        id_uses_rs1;
     logic        id_uses_rs2;
 
-    // 向量译码（M2 02/03 票）：custom-0 + funct3=000/001 = VLE32/VSE32。
-    // id_vd 取 [9:7]（低 3 位）；vd ≥ 8 的截断行为不在测试范围——编码约定里
-    // vd 只用 0-7。VSE 是 S-type 布局：没有 rd 字段，[11:7] 是 imm[4:0]，
-    // 它的向量源在 rs2 字段 [24:20]（低 3 位是寄存器号）。id_vec_word 是
-    // ID 级算好的 dmem 字索引，在 id_rs1_v 就绪后才赋值。
+    // 向量译码（M2 02/03/04 票）：custom-0 + funct3 选指令：
+    // 000=VLE32、001=VSE32、010=VMAC、011=VXOR。字段按各指令布局复用：
+    //   VLE32 I-type：[19:15]=rs1 基址、[11:7]=vd；
+    //   VSE32 S-type：[19:15]=rs1 基址、[24:20]=vs（存储数据源）；
+    //   VMAC/VXOR R-type：[24:20]=vs2、[19:15]=vs1、[11:7]=vd。
+    // 所以 id_vd 恒取 [9:7]、id_vs2 恒取 [22:20]、id_vs1 恒取 [17:15]
+    // （各取低 3 位；寄存器号只用 0-7，高位截断不在测试范围——编码约定）。
     logic        id_is_vec;
     logic [2:0]  id_vec_op;   // funct3，即队列里的 op 编码
-    logic        id_is_vle, id_is_vse;
+    logic        id_is_vle, id_is_vse, id_is_vmac, id_is_vxor;
     logic [2:0]  id_vd;
-    logic [2:0]  id_vs2;
+    logic [2:0]  id_vs1, id_vs2;
     logic [31:0] id_vec_addr;
     logic [7:0]  id_vec_word;
     assign id_vd  = if_id.instr[9:7];
+    assign id_vs1 = if_id.instr[17:15];
     assign id_vs2 = if_id.instr[22:20];
     assign id_vec_op = if_id.instr[14:12];
-    assign id_is_vle = id_is_vec && (id_vec_op == OP_VLE);
-    assign id_is_vse = id_is_vec && (id_vec_op == OP_VSE);
+    assign id_is_vle  = id_is_vec && (id_vec_op == OP_VLE);
+    assign id_is_vse  = id_is_vec && (id_vec_op == OP_VSE);
+    assign id_is_vmac = id_is_vec && (id_vec_op == OP_VMAC);
+    assign id_is_vxor = id_is_vec && (id_vec_op == OP_VXOR);
 
     always_comb begin
         id_rd         = if_id.instr[11:7];
@@ -383,20 +391,24 @@ module core_top (
                 id_alu_op = ALU_JAL;
             end
 
-            // custom-0（7'b0001011）：M2 自定义向量扩展。03 票认 funct3=000
-            // （VLE32）与 001（VSE32）；010/011 留给 04 票的 VMAC/VXOR，现在
-            // 按未知 funct3 处理——不发射、不写回，当空操作流过。
-            // 向量指令的标量控制位全部保持默认 0：它在标量流水线里不写
-            // regs、不访存、不决议分支；id_is_vec 只用来触发队列发射。
-            // id_uses_rs1=1 让 ID 旁路与基址冒险检测把 rs1 当真正的源；
-            // 注意 VSE 的 [24:20] 是向量源号不是标量 rs2，id_uses_rs2 保持 0
-            // ——否则 hazard 检测会拿它去比对标量 rd，误判出停顿。
+            // custom-0（7'b0001011）：M2 自定义向量扩展。funct3=000（VLE32）、
+            // 001（VSE32）、010（VMAC）、011（VXOR）；其余 funct3 按未知
+            // 处理——不发射、不写回，当空操作流过。
+            // 向量指令的标量控制位全部保持默认 0：它在标量流水线里
+            // 不写 regs、不访存、不决议分支；id_is_vec 只用来触发队列发射。
+            // id_uses_rs1 只有访存形态置 1（rs1 是基址，要 ID 旁路与基址
+            // 冒险检测）；VMAC/VXOR 的 [19:15]/[24:20] 是向量号不是标量源，
+            // 参与标量 hazard/forwarding 会把向量号当寄存器号误停顿
+            // （LUI/JAL 伪字段同款坑）——uses 全保持 0。
             // valid 门是必须的：复位释放前 IF/ID 里可能残留指令字。
             7'b0001011: begin
                 if (if_id.valid && (id_vec_op == OP_VLE ||
-                                    id_vec_op == OP_VSE)) begin
+                                    id_vec_op == OP_VSE ||
+                                    id_vec_op == OP_VMAC ||
+                                    id_vec_op == OP_VXOR)) begin
                     id_is_vec   = 1'b1;
-                    id_uses_rs1 = 1'b1;
+                    id_uses_rs1 = (id_vec_op == OP_VLE) ||
+                                  (id_vec_op == OP_VSE);
                 end
             end
 
@@ -504,12 +516,18 @@ module core_top (
     logic id_vec_stall, id_stall, vec_issue;
     logic [3:0] vec_inflight;
 
-    // 记分板命中：要用的 vreg 还有未退休写。对 VLE 查目的 vd（RAW 读旧值
-    // 与 WAW 都由这一位挡住——单后端按序完成时 WAW 本来不会错序，但让第二条
-    // 在发射口等，记分板语义最直白）；VSE 没有目的寄存器，查存储数据源
-    // vs2：源若仍有未退休写，执行时读 vregs 会拿到旧值。
+    // 记分板命中：要用的 vreg 还有未退休写。按 op 查不同的位——
+    //   VLE：查目的 vd（RAW 读旧值与 WAW 都由这一位挡住——单后端按序完成
+    //        时 WAW 本来不会错序，但让第二条在发射口等，记分板语义最直白）；
+    //   VSE：无目的寄存器，查存储数据源 vs2（源仍有未退休写则执行时读到旧值）；
+    //   VMAC/VXOR：查两源 + 目的。vs1/vs2 是 RAW（后端执行时读 vregs 要读
+    //        架构值），vd 是 WAW（vd 同时是累加器输入，所以这里也是 RAW 的
+    //        一部分：VMAC 的 vd += ... 读旧 vd 也必须等旧写退休）。
     assign vec_sb_hit = id_is_vle ? scoreboard[id_vd] :
-                        id_is_vse ? scoreboard[id_vs2] : 1'b0;
+                        id_is_vse ? scoreboard[id_vs2] :
+                        (id_is_vmac || id_is_vxor) ?
+                            (scoreboard[id_vs1] || scoreboard[id_vs2] ||
+                             scoreboard[id_vd]) : 1'b0;
 
     // 发射预算 = 队列 + ROB 的总在飞条数 ≤ 4。为什么不只看队列满：一条
     // 指令从队列弹出时结果正压进 ROB，若只看 q_count，会在「4 条在飞、
@@ -523,11 +541,13 @@ module core_top (
 
     // 基址冒险：rs1 的生产者还在 ID/EX 或 EX/MEM，地址会算错。对这两段
     // 全停顿；生产者进 MEM/WB 后由 ID 旁路接住（距离 3 不停）。wb_hit 已
-    // 含 rd!=0，rs1=x0 天然不命中。
+    // 含 rd!=0，rs1=x0 天然不命中。id_uses_rs1 门把 VMAC/VXOR 排除在外：
+    // 它们的 [19:15] 是向量号 vs1，不是标量基址，否则会撞上同号标量生产者
+    // 白停几拍。
     // ponytail: 基址冒险用全停顿而不是 ID 级三选一 forwarding mux，因为
     // 向量地址只在 ID 用一次、不进 EX，建 mux 不值得。升级路径：若停顿
     // 在周期证据里变贵，再把 EX 入口的两条 forwarding 复制到 ID。
-    assign vec_addr_hazard = id_is_vec &&
+    assign vec_addr_hazard = id_is_vec && id_uses_rs1 &&
         (wb_hit(id_ex.valid, id_ex.wb_en, id_ex.rd, if_id.instr[19:15]) ||
          wb_hit(ex_mem.valid, ex_mem.wb_en, ex_mem.rd, if_id.instr[19:15]));
 
@@ -656,8 +676,10 @@ module core_top (
     //           lane_cnt==3 的沿同时做三件事：结果（work_next，含 lane 3）
     //           压入 ROB、队列弹出、回到 IDLE。
     // lane 的数据动作按 op 区分：VLE 读 dmem 进 work；VSE 把 vregs 源 lane
-    // 写进 dmem。VSE 的 dmem 写与标量 SW 的 MEM 写同款（时序写），并进同一
-    // 个 always_ff 写口（互斥由下方 barrier 保证，见时序块注释）。
+    // 写进 dmem；VMAC 做一次 32bit 乘累加；VXOR 做一次 32bit 异或（04 票）。
+    // VSE 的 dmem 写与标量 SW 的 MEM 写同款（时序写），并进同一个 always_ff
+    // 写口（互斥由下方 barrier 保证，见时序块注释）。VMAC/VXOR 不访存，
+    // 不进 pending 计数、不受后端 barrier 门约束。
     //
     // 队列/ROB 的压入与弹出都发生在同一个完成沿，所以它们的 next 阵列必须
     // 一起算：先按弹出前移，再在尾部追加压入，时序块整体非阻塞赋值。
@@ -675,7 +697,8 @@ module core_top (
     logic [1:0]  be_lane;
     logic [7:0]  be_word;
     logic [31:0] be_lane_rdata;
-    logic [127:0] be_vs2_val;
+    logic [127:0] be_vd_val, be_vs1_val, be_vs2_val;
+    logic [31:0] be_mul_a, be_mul_b, be_mul_prod;
     vec_q_t      id_q_push;
     rob_t        be_rob_push;
 
@@ -720,26 +743,66 @@ module core_top (
     assign be_word = q[0].addr_word + {6'd0, be_lane};
     assign be_lane_rdata = dmem[be_word];
 
-    // VSE 的存储数据：执行时读 vregs 源（不在发射时快照）。正确性由
-    // 「队列按序 + ROB 按序退休 + 发射时记分板查源」保证——源 vreg 若有
-    // 未退休写，发射就被挡住；执行期间更年轻的写不可能先退休。
+    // 向量源操作数：执行时读 vregs（不在发射时快照）。正确性由「队列按序 +
+    // ROB 按序退休 + 发射时记分板查源」保证——源 vreg 若有未退休写，发射
+    // 就被挡住；执行期间更年轻的写不可能先退休。
+    //
+    // 特别地，后端在上一条退休的同一拍启动下一条时，读到的 vregs 仍是旧值；
+    // 但下一条的 vd/vs 若与上一条 vd 相同，发射早被记分板挡到退休之后
+    // （清位沿的下一拍才放行），所以同拍读旧值不构成错误。这就是解耦核里
+    // 依赖链仍然串行的原因：记分板只让无冲突的指令重叠。
     assign be_head_store = (q[0].op == OP_VSE);
+    assign be_vd_val  = vregs[q[0].vd];
+    assign be_vs1_val = vregs[q[0].vs1];
     assign be_vs2_val = vregs[q[0].vs2];
+
+    // VMAC 的 32bit 乘法：操作数与结果都显式声明 32bit。结果取低 32 位是
+    // ISA 语义（回绕，无饱和/无标志位），不是溢出 bug；显式 32bit 中间量
+    // 让 SV 的宽度扩展规则没有发挥空间。
+    // ponytail: 每 lane 一拍一次乘加、结果截到 32bit；升级路径是 int8 打包
+    // 乘加或多 lane 并行（M3/档位二），M2 不做。
+    assign be_mul_a = be_vs1_val[32 * be_lane +: 32];
+    assign be_mul_b = be_vs2_val[32 * be_lane +: 32];
+    assign be_mul_prod = be_mul_a * be_mul_b;
 
     always_comb begin
         // 在旧值上覆盖本拍 lane 的 32bit 槽位；lane 3 完成时这个 work_next
         // 就是完整的 128bit 结果。压 ROB 必须用它，不能用在沿上才更新的
         // 旧 work——那会差最后一个 lane（本设计最容易差一拍的地方）。
         work_next = work;
-        work_next[32 * be_lane +: 32] = be_lane_rdata;
+        case (q[0].op)
+            OP_VLE: work_next[32 * be_lane +: 32] = be_lane_rdata;
+            OP_VMAC: begin
+                // 启动拍（IDLE，lane 0）的累加器初值是旧 vd（整个 128bit，
+                // 不能只初始化 lane 0，其余 lane 会残留上一次执行的 work）；
+                // 之后各 lane 的初值是本指令已累加好的 work 槽位。
+                if (bstate == B_IDLE) begin
+                    work_next = be_vd_val;
+                end
+                work_next[32 * be_lane +: 32] =
+                    (bstate == B_IDLE ? be_vd_val[32 * be_lane +: 32]
+                                      : work[32 * be_lane +: 32]) + be_mul_prod;
+            end
+            OP_VXOR: begin
+                // 4 个 lane 全部覆写，不需要初值（清零惯用法 vd=vd^vd。
+                // 源 vd 在发射时已被记分板保证无未退休写）。
+                work_next[32 * be_lane +: 32] =
+                    be_vs1_val[32 * be_lane +: 32] ^
+                    be_vs2_val[32 * be_lane +: 32];
+            end
+            default: work_next[32 * be_lane +: 32] = be_lane_rdata;
+        endcase
     end
 
     // 发射条目：ID 级把译码结果打包。操作数不打包（传编号不传数据）。
     always_comb begin
         id_q_push.op        = id_vec_op;
         id_q_push.vd        = id_vd;
-        id_q_push.vs1       = 3'd0;  // 字段就位，04 票 VMAC 填
-        id_q_push.vs2       = id_is_vse ? id_vs2 : 3'd0;
+        // vs1 只有 R-type 计算形态有效；vs2 是 VSE 的存储数据源与
+        // VMAC/VXOR 的第二源。VLE 的 [24:20] 是 imm[4:0]，不能填进来。
+        id_q_push.vs1       = (id_is_vmac || id_is_vxor) ? id_vs1 : 3'd0;
+        id_q_push.vs2       = (id_is_vse || id_is_vmac || id_is_vxor) ?
+                              id_vs2 : 3'd0;
         id_q_push.addr_word = id_vec_word;
     end
 
@@ -794,13 +857,13 @@ module core_top (
                          (be_complete ? 3'd1 : 3'd0);
     end
 
-    // 记分板 next：发射置位（只有 VLE 有目的寄存器；VSE 是存储不置位）、
+    // 记分板 next：发射置位（VLE/VMAC/VXOR 有目的 vd；VSE 是存储不置位）、
     // 退休清位（is_store 的退休不碰记分板）。同一沿对同一位的置位与清位
     // 不可能发生（要发射的 vd 会被 vec_sb_hit 挡住），非阻塞赋值天然安全；
     // 这里让退休写在后面，万一将来规则放宽也以「已退休」为准。
     always_comb begin
         scoreboard_next = scoreboard;
-        if (vec_issue && id_is_vle) begin
+        if (vec_issue && (id_is_vle || id_is_vmac || id_is_vxor)) begin
             scoreboard_next[id_vd] = 1'b1;
         end
         if (rob_retire && !rob[0].is_store) begin

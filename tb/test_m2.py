@@ -19,13 +19,15 @@ bubble、flush 都是内部实现，只用波形看。
 M2 02 票起 vregs 由退休（retire）路径真正写回：VLE32 从 dmem 读 4 个连续字，
 经指令队列 → 逐 lane 后端 → ROB 按序退休进 vregs。M2 03 票起 VSE32 把向量
 lane 写进 dmem（存储退休不写 vregs），标量与向量访存经双向 memory barrier
-保持 dmem 程序序。
+保持 dmem 程序序。M2 04 票补齐 VMAC/VXOR 计算通路，并用 RAW 链与 WAW 探针
+把记分板对两源（vs1/vs2）与目的（vd）的停顿逐格卡死。
 
 复制 test_m1b.py 是票面锁定的刻意近路：26 项必须与 M1b 逐字一致，才能充当
 「前端时序未被向量逻辑扰动」的强断言；天花板是 fixture 或期望修正要两处同步，
 升级路径是抽共享测试模块。文中沿用 M1b 原文的「02 票」均指 M1 阶段的 02 票
-（M1a 流水线），不是 M2 02 票；M2 的向量测试集中在本文件 D/E 节（D 为 02 票
-VLE32，E 为 03 票 VSE32 与双向 memory barrier）。
+（M1a 流水线），不是 M2 02 票；M2 的向量测试集中在本文件 D/E/F 节（D 为 02 票
+VLE32，E 为 03 票 VSE32 与双向 memory barrier，F 为 04 票 VMAC/VXOR 与
+RAW/WAW 记分板定向）。
 """
 
 import cocotb
@@ -683,6 +685,7 @@ async def test_vle_two(dut):
 # E. M2 03 票：VSE32 向量存储与双向 memory barrier（dmem 程序序）
 # ---------------------------------------------------------------------------
 
+
 @cocotb.test()
 async def test_vse_basic(dut):
     """VSE32 单条（vse_basic.hex）：v4 的 4 个 lane 写进 dmem[8..11]。
@@ -869,3 +872,245 @@ async def test_vregs_reset(dut):
         0: 0, 1: 0x00000004000000030000000200000001,
         2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
     })
+
+
+# ---------------------------------------------------------------------------
+# F. M2 04 票：VMAC / VXOR 计算通路与 RAW/WAW 记分板定向
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_vmac_single(dut):
+    """VMAC 单条（vmac_single.hex）：v3 += v1*v2，4 lane 手算 + 精确周期。
+
+    预置 dmem[0..3]={1,2,3,4}、[4..7]={5,6,7,8}、[8..11]={10,10,10,10}：
+      PC=0  0000008B  VLE32 v1, 0(x0)
+      PC=4  0100010B  VLE32 v2, 16(x0)
+      PC=8  0200018B  VLE32 v3, 32(x0)
+      PC=12 0020A18B  VMAC v3, v1, v2
+      PC=16 0230180B  VSE32 v3, 48(x0)   （票面 0030180B 漏 imm[5]→bit25，
+                        按汇编语义 48(x0) 修正；与 03 票同类票面坑）
+      PC=20 0000006F  JAL x0, 0
+
+    逐拍推导：
+      VLE1/2/3 依次 e2/e3/e4 发射（置 sb[v1]/sb[v2]/sb[v3]），
+      lanes c3–c6 / c7–c10 / c11–c14，退休 e7 / e11 / e15（对应 sb 位清）。
+      VMAC：ID c5 起查三源 sb[v1]||sb[v2]||sb[v3]，停 11 拍（c5–c15）；
+            c16 三源全清才发射 e16（重新置 sb[v3]），lanes c17–c20，
+            e20 压 ROB，e21 退休：v3 = {10+1*5, 10+2*6, 10+3*7, 10+4*8}
+            = {15,22,31,42}（32bit 乘加，本 fixture 不触发回绕）。
+      VSE：ID c17 起查源 sb[v3] 停到 c21，e22 发射；lanes c23–c26
+            写 dmem[12..15]。
+    **N = 26**（最后 lane 的 dmem 写沿 e26，不是 VSE 退休沿 e27）。
+    若 VMAC 起步拍只初始化 lane 0 而其余 lane 沿用上一次 work 残留，
+    v3 的 lane1..3 会错；若乘法宽度按 64bit 扩展而不截断，结果同样错。
+    """
+    await boot(dut, "vmac_single.hex")
+    for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 10, 10, 10, 10]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 25)
+    check_dmem(dut, {12: 15, 13: 22, 14: 31})
+    assert int(dut.dmem[15].value) == 0, "第 25 拍 dmem[15] 不应已写入"
+    check_vregs(dut, {3: 0x0000002A0000001F000000160000000F})
+    await run_cycles(dut, 1)
+    check_vregs(dut, {
+        0: 0,
+        1: 0x00000004000000030000000200000001,
+        2: 0x00000008000000070000000600000005,
+        3: 0x0000002A0000001F000000160000000F,
+        4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_dmem(dut, {12: 15, 13: 22, 14: 31, 15: 42})
+    check_regs(dut, {i: 0 for i in range(32)})
+
+
+@cocotb.test()
+async def test_vmac_source_order(dut):
+    """VMAC 两源记分板定向（vmac_source_order.hex）：vs1/vs2 各被卡死一次。
+
+    票面 4 个 fixture 里，VMAC 的停顿都由最后一个退休的生产者决定；若只查
+    vd 也能碰巧跑绿（审查发现的覆盖缺口）。本探针把两个 VMAC 的「最后退休
+    依赖」分别放在 vs2 与 vs1 上——漏查任一项都会在**值**上出错，而不是只
+    表现在周期上：
+
+    预置 dmem[0..3]={1,2,3,4}、[4..7]={5,6,7,8}、[8..11]={9,10,11,12}：
+      PC=0  0000008B  VLE32 v1, 0(x0)      （VMAC1 的 vs1）
+      PC=4  0100010B  VLE32 v2, 16(x0)     （VMAC1 的 vs2）
+      PC=8  0020A20B  VMAC v4, v1, v2
+      PC=12 0200018B  VLE32 v3, 32(x0)     （VMAC2 的 vs1）
+      PC=16 0011A28B  VMAC v5, v3, v1
+      PC=20 0250180B  VSE32 v5, 48(x0)
+      PC=24 0000006F  JAL x0, 0
+
+    逐拍推导：
+      VLE1/2：e2/e3 发射，退休 e7/e11。
+      VMAC1：ID c4 起查 sb[v1]（e7 清）与 sb[v2]（e11 清），停 8 拍
+             （c4–c11）→ e12 发射；后端在 VLE2 之后 lanes e13–e16，
+             e16 压 ROB，e17 退休（v4 = v1*v2）。
+      VLE3：c13 无依赖 → e13 发射（sb[v3] 置），lanes e17–e20，退休 e21。
+      VMAC2：ID c14 起查 sb[v3]（e21 清）与 sb[v1]（e7 清），停 8 拍
+             （c14–c21）→ e22 发射（sb[v5] 置）；lanes e23–e26，
+             e26 压 ROB，e27 退休（v5 = v3*v1）。
+      VSE：ID c23 起查源 sb[v5]（e27 清），停 5 拍（c23–c27）→ e28 发射；
+             lanes e29–e32 写 dmem[12..15]。
+    **N = 32**（最后 lane 写沿 e32）。
+
+    构造保证（漏查时值必错）：
+      - 漏查 vs2 → VMAC1 在 e8 就发射，排在 VLE2 之后执行，lane0 的
+        组合读落在 c11——VLE2 的退休写 e11 尚未生效，读到旧 v2=0。
+      - 漏查 vs1 → VMAC2 在 e14 就发射，排在 VLE3 之后执行，lane0 的
+        组合读恰在 VLE3 的退休沿 e21，读到旧 v3=0。
+      - vd 项由 test_vmac_single 卡死（vd 的生产者最后退休，漏查则累加器
+        读到旧 0）；WAW 由 test_waw_probe 卡死。
+    """
+    await boot(dut, "vmac_source_order.hex")
+    for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 31)
+    check_dmem(dut, {12: 9, 13: 20, 14: 33})
+    assert int(dut.dmem[15].value) == 0, "第 31 拍 dmem[15] 不应已写入"
+    check_vregs(dut, {
+        4: 0x00000020000000150000000C00000005,
+        5: 0x00000030000000210000001400000009,
+    })
+    await run_cycles(dut, 1)
+    check_vregs(dut, {
+        0: 0,
+        1: 0x00000004000000030000000200000001,
+        2: 0x00000008000000070000000600000005,
+        3: 0x0000000C0000000B0000000A00000009,
+        4: 0x00000020000000150000000C00000005,
+        5: 0x00000030000000210000001400000009,
+        6: 0, 7: 0,
+    })
+    check_dmem(dut, {12: 9, 13: 20, 14: 33, 15: 48})
+    check_regs(dut, {i: 0 for i in range(32)})
+
+
+@cocotb.test()
+async def test_vxor_zero(dut):
+    """VXOR 清零惯用法（vxor_zero.hex）：v1 = v1^v1 → 0，再存回 dmem。
+
+    预置 dmem[0..3]={7,8,9,10}；目标区 dmem[4..7] 预置哨兵 0x11111111
+    ——票面只要求预置 [0..3]，但 VSE 写的是 0，若目标区初值也是 0，最后一个
+    lane 的写沿在架构状态上不可观测，N 的两边夹逼就失去意义；哨兵只服务
+    于周期断言，不改变终值期望：
+      PC=0  0000008B  VLE32 v1, 0(x0)
+      PC=4  0010B08B  VXOR v1, v1, v1
+      PC=8  0010180B  VSE32 v1, 16(x0)
+      PC=12 0000006F  JAL x0, 0
+
+    逐拍推导：
+      VLE ：e2 发射（sb[1] 置），lanes c3–c6，e7 退休（sb[1] 清）。
+      VXOR：ID c3 起 vs1/vs2/vd 三处都命中 sb[1]（RAW+WAW），停 5 拍
+            （c3–c7；e7 清位后 c8 才看到 0）→ e8 发射（sb[1] 重新置位）；
+            lanes c9–c12，e12 压 ROB，e13 退休（v1=0、sb[1] 清）。
+      VSE ：ID c4 起查存储源 sb[1] 停 10 拍（c4–c13）→ e14 发射；
+            lanes c15–c18 写 dmem[4..7] 全 0。
+    **N = 18**（最后 lane 写沿 e18）。若 VXOR 未执行，VSE 写回 {7,8,9,10}，
+    终值断言失败；若 RAW/WAW 停顿缺失，VSE 的写沿会提前到 e13–e16，
+    第 17 拍的哨兵断言失败——结果碰巧仍对，这正是要靠周期卡死的地方。
+    """
+    await boot(dut, "vxor_zero.hex")
+    for i, v in enumerate([7, 8, 9, 10]):
+        dut.dmem[i].value = v
+    for i in range(4, 8):
+        dut.dmem[i].value = 0x11111111
+
+    await run_cycles(dut, 17)
+    check_dmem(dut, {4: 0, 5: 0, 6: 0})
+    assert int(dut.dmem[7].value) == 0x11111111, "第 17 拍 dmem[7] 不应已写入"
+    await run_cycles(dut, 1)
+    check_vregs(dut, {v: 0 for v in range(8)})
+    check_dmem(dut, {4: 0, 5: 0, 6: 0, 7: 0})
+    check_regs(dut, {i: 0 for i in range(32)})
+
+
+@cocotb.test()
+async def test_vmac_raw_chain(dut):
+    """背靠背 VMAC RAW 链（vmac_raw_chain.hex）：依赖链串行化的量化形状。
+
+    boot 后直写 vregs[2]={1,2,3,4}、vregs[3]={1,1,1,1}（必须在 boot 之后：
+    复位会清 vregs，boot 前写会被清掉）；dmem 全零：
+      PC=0  0010B08B  VXOR v1, v1, v1   （累加器清零）
+      PC=4  0031208B  VMAC v1, v2, v3
+      PC=8  0031208B  VMAC v1, v2, v3
+      PC=12 0010100B  VSE32 v1, 0(x0)
+      PC=16 0000006F  JAL x0, 0
+
+    逐拍推导：
+      VXOR ：e2 发射（sb[1] 置），lanes c3–c6，e7 退休（sb[1] 清）。
+      VMAC1：ID c3 起查 sb[v1]/sb[v2]/sb[v3] 停 5 拍（c3–c7，v1 清位后
+             c8 才放行）→ e8 发射（sb[1] 重新置位）；lanes c9–c12，
+             e12 压 ROB，e13 退休（v1={1,2,3,4}）。
+      VMAC2：ID c4 起停 10 拍（c4–c13：sb[1] 在 e8 置位、e13 清位）→
+             e14 发射；lanes c15–c18，e18 压 ROB，e19 退休
+             （v1={2,4,6,8}）。
+      VSE  ：ID c5 起停 15 拍（c5–c19）→ e20 发射；lanes c21–c24 写
+             dmem[0..3]={2,4,6,8}。
+    相邻两条 VMAC 的发射间隔 = 6 拍（4 lane + 1 退休 + 1 可见性）——
+    这就是记分板代价的直接观测：解耦不等于依赖链加速，冲突指令仍在 ID 串行。
+    **N = 24**（最后 lane 写沿 e24）。第 23 拍 dmem[3] 仍 0、v1 已退休；
+    若记分板漏查 vs1/vs2/vd 任一位，VMAC2 提前发射，写沿整体前移，
+    第 23 拍的 dmem[3]=0 断言失败。
+    """
+    await boot(dut, "vmac_raw_chain.hex")
+    dut.vregs[2].value = 0x00000004000000030000000200000001
+    dut.vregs[3].value = 0x00000001000000010000000100000001
+
+    await run_cycles(dut, 23)
+    check_vregs(dut, {1: 0x00000008000000060000000400000002})
+    check_dmem(dut, {0: 2, 1: 4, 2: 6})
+    assert int(dut.dmem[3].value) == 0, "第 23 拍 dmem[3] 不应已写入"
+    await run_cycles(dut, 1)
+    check_vregs(dut, {
+        0: 0,
+        1: 0x00000008000000060000000400000002,
+        2: 0x00000004000000030000000200000001,
+        3: 0x00000001000000010000000100000001,
+        4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_dmem(dut, {0: 2, 1: 4, 2: 6, 3: 8})
+    check_regs(dut, {i: 0 for i in range(32)})
+
+
+@cocotb.test()
+async def test_waw_probe(dut):
+    """WAW 探针（waw_probe.hex）：连续两条 VLE 写同一 vd 被挡在发射口。
+
+    预置 dmem[0..3]={1,1,1,1}、[4..7]={9,9,9,9}：
+      PC=0  0000008B  VLE32 v1, 0(x0)
+      PC=4  0100008B  VLE32 v1, 16(x0)   （WAW：同 vd）
+      PC=8  0210100B  VSE32 v1, 32(x0)
+      PC=12 0000006F  JAL x0, 0
+    票面写 PC=4 为 0100010B——那是 vd=2 的 VLE32，根本不构成 WAW（实跑
+    dmem[8]=1 暴露：VSE 存的是第一条 VLE 的 v1）。按汇编语义修正为 0100008B。
+
+    逐拍推导：
+      VLE1：e2 发射（sb[1] 置），lanes c3–c6，e7 退休（sb[1] 清）。
+      VLE2：ID c3 起 WAW 命中 sb[1] 停 5 拍（c3–c7）→ e8 发射（重新置位）；
+            lanes c9–c12，e12 压 ROB，e13 退休（v1={9,9,9,9}，第二条赢）。
+      VSE ：ID c4 起查存储源 sb[1] 停 10 拍（c4–c13）→ e14 发射；
+            lanes c15–c18 写 dmem[8..11]={9,9,9,9}。
+    **N = 18**（最后 lane 写沿 e18）。
+    若 WAW 不挡：VLE2 提前到 e3 发射、e11 退休，VSE 提前到 e12 发射、
+    e16 完成——架构终值碰巧仍对（退休按序，第二条 VLE 自然覆盖第一条），
+    但第 17 拍的 dmem[11]=0 断言失败。本探针专门用周期卡死 WAW 停顿：
+    **结果对但周期错 = WAW 停顿缺失**。
+    """
+    await boot(dut, "waw_probe.hex")
+    for i, v in enumerate([1, 1, 1, 1, 9, 9, 9, 9]):
+        dut.dmem[i].value = v
+
+    await run_cycles(dut, 17)
+    check_dmem(dut, {8: 9, 9: 9, 10: 9})
+    assert int(dut.dmem[11].value) == 0, "第 17 拍 dmem[11] 不应已写入"
+    await run_cycles(dut, 1)
+    check_vregs(dut, {
+        0: 0,
+        1: 0x00000009000000090000000900000009,
+        2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_dmem(dut, {8: 9, 9: 9, 10: 9, 11: 9})
+    check_regs(dut, {i: 0 for i in range(32)})

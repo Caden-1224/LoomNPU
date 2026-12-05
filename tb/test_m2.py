@@ -20,14 +20,17 @@ M2 02 票起 vregs 由退休（retire）路径真正写回：VLE32 从 dmem 读 
 经指令队列 → 逐 lane 后端 → ROB 按序退休进 vregs。M2 03 票起 VSE32 把向量
 lane 写进 dmem（存储退休不写 vregs），标量与向量访存经双向 memory barrier
 保持 dmem 程序序。M2 04 票补齐 VMAC/VXOR 计算通路，并用 RAW 链与 WAW 探针
-把记分板对两源（vs1/vs2）与目的（vd）的停顿逐格卡死。
+把记分板对两源（vs1/vs2）与目的（vd）的停顿逐格卡死。M2 05 票把四块硬骨头
+做成量化探针：发射预算满（q+rob==4）、taken 冲刷杀死未发射向量指令、
+dot-product kernel（mac_loop）、以及「标量被向量 lane 窗口掩盖」的解耦重叠。
 
 复制 test_m1b.py 是票面锁定的刻意近路：26 项必须与 M1b 逐字一致，才能充当
 「前端时序未被向量逻辑扰动」的强断言；天花板是 fixture 或期望修正要两处同步，
 升级路径是抽共享测试模块。文中沿用 M1b 原文的「02 票」均指 M1 阶段的 02 票
-（M1a 流水线），不是 M2 02 票；M2 的向量测试集中在本文件 D/E/F 节（D 为 02 票
-VLE32，E 为 03 票 VSE32 与双向 memory barrier，F 为 04 票 VMAC/VXOR 与
-RAW/WAW 记分板定向）。
+（M1a 流水线），不是 M2 02 票；M2 的向量测试集中在本文件 D/E/F/G 节（D 为
+02 票 VLE32，E 为 03 票 VSE32 与双向 memory barrier，F 为 04 票 VMAC/VXOR
+与 RAW/WAW 记分板定向，G 为 05 票发射预算/冲刷/MAC 循环/解耦重叠探针，
+含合并预算的补充分片）。
 """
 
 import cocotb
@@ -1114,3 +1117,312 @@ async def test_waw_probe(dut):
     })
     check_dmem(dut, {8: 9, 9: 9, 10: 9, 11: 9})
     check_regs(dut, {i: 0 for i in range(32)})
+
+
+# ---------------------------------------------------------------------------
+# G. M2 05 票：发射预算 / 冲刷 / MAC 循环 / 解耦重叠探针
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_queue_full(dut):
+    """发射预算满（queue_full.hex）：7 条独立 VLE 被 q+rob==4 挡住第 5 条。
+
+    预置 dmem[0..27] = 1..28（字 i 的值 = i+1）；7 条 VLE 写 v1..v7，地址
+    互不重叠：
+      PC=0  0000008B  VLE32 v1, 0(x0)
+      PC=4  0100010B  VLE32 v2, 16(x0)
+      PC=8  0200018B  VLE32 v3, 32(x0)
+      PC=12 0300020B  VLE32 v4, 48(x0)
+      PC=16 0400028B  VLE32 v5, 64(x0)
+      PC=20 0500030B  VLE32 v6, 80(x0)
+      PC=24 0600038B  VLE32 v7, 96(x0)
+      PC=28 0000006F  JAL x0, 0
+
+    逐拍推导（预算 = q_count + rob_count；它同时守住队列与 ROB 不溢出）：
+      VLE1/2/3/4：IF c1/c2/c3/c4，ID c2/c3/c4/c5，依次发射 e2/e3/e4/e5。
+                  此时预算 4，第 5 条必须等。
+      VLE1 后端 lanes c3–c6，e6 完成：队列弹出、ROB 压入——预算仍是 4
+      （q=3 + rob=1），所以 c7 的 VLE5 继续停。
+      VLE1 退休 e7：rob 清 0，预算降到 3，c8 才放行 → VLE5 发射 e8。
+      VLE5 lanes c19–c22、退休 e23；同款预算循环让 VLE6 停 c9–c11、
+      发射 e12（lanes c23–c26、退休 e27），VLE7 停 c13–c15、发射 e16
+      （lanes c27–c30、退休 e31）。
+    停顿期间的 ID 冻结会连带冻住 IF/ID 与 pc：VLE6/VLE7 早已被取进 IF，
+    但要等前一条发射后才能真正进 ID（票面 trace 的 ID 起始拍少算了冻结的
+    第一拍，发射/退休沿与最终 N 一致）。
+    **N = 31**（VLE7 退休写 v7 的沿；它最后 lane 的 dmem 读沿 e30 不改
+    架构状态，所以周期口径等的是退休沿）。
+    预算规则的覆盖边界：若只查 q_count，VLE5/6/7 的发射沿会各提前一拍
+    （e7/e11/e15），但单后端已被前 4 条排满，执行/退休沿不变——所以本
+    fixture 的 N=31 只能卡死「预算满会停」，区分不了 q 与 q+rob。合并预算
+    的架构可观测性由补充 fixture `budget_combined.hex` 承担（7 条 VLE +
+    13 条标量尾巴，N=32）：q-only 变异体会让最后一条标量提前一拍写回。
+    """
+    await boot(dut, "queue_full.hex")
+    for i in range(28):
+        dut.dmem[i].value = i + 1
+
+    vregs_final = {
+        1: 0x00000004000000030000000200000001,
+        2: 0x00000008000000070000000600000005,
+        3: 0x0000000C0000000B0000000A00000009,
+        4: 0x000000100000000F0000000E0000000D,
+        5: 0x00000014000000130000001200000011,
+        6: 0x00000018000000170000001600000015,
+        7: 0x0000001C0000001B0000001A00000019,
+    }
+    await run_cycles(dut, 30)
+    check_vregs(dut, {k: v for k, v in vregs_final.items() if k != 7})
+    assert int(dut.vregs[7].value) == 0, "第 30 拍 v7 不应已退休"
+    await run_cycles(dut, 1)
+    check_vregs(dut, vregs_final)
+    check_dmem(dut, {i: i + 1 for i in range(28)})
+    check_regs(dut, {i: 0 for i in range(32)})
+
+
+@cocotb.test()
+async def test_budget_combined(dut):
+    """合并预算定向（budget_combined.hex）：q+rob==4 被架构状态卡死。
+
+    queue_full 的 7 条 VLE 把单后端排满，q-only 变异体提前的发射沿被
+    backend 的固定 4 lane 隐藏，N 不变。本补充 fixture 在 7 条 VLE 后面接
+    13 条独立标量 ADDI，让「第 5 条早一拍发射」转化为「前端早一拍放行」，
+    最终体现在最后一条标量的写回沿上——这是合并预算的可观测形状。
+
+    预置 dmem[0..27] = 1..28；前 7 条 VLE 与 queue_full 完全相同：
+      PC=0..24  VLE32 v1..v7, 偏移 0/16/.../96(x0)
+      PC=28..76 ADDI x10..x22, x0, 1..13
+      PC=80     JAL x0, 0
+
+    逐拍推导（q+rob 合并预算，实跑 VCD 校准）：
+      VLE1..VLE4 发射 e2/e3/e4/e5（预算 4）。
+      VLE1 完成 e6（q=3, rob=1，预算仍 4）→ VLE5 继续停 c7；
+      VLE1 退休 e7 → c8 放行，VLE5 发射 e8。
+      同款：VLE6 停 c9–c11、发射 e12；VLE7 停 c13–c15、发射 e16。
+      e16 发射的同一沿把 ADDI1（PC28）锁进 IF/ID；ADDI1 的 IF 槽是 c16，
+      后续 12 条逐拍跟进，ADDI13（x22=13）在 IF c28 → WB e32。
+      VLE7 仍在 e31 退休。**N = 32**（x22 写回沿）。
+    变异体对照（只看 q_count）：VLE5/6/7 改在 e7/e11/e15 发射，ADDI 流
+    整体提前一拍，ADDI13 在 e31 写回；VLE7 也在 e31 退休，于是 N=31。
+    本测试在第 31 拍断言 x22==0——q-only 变异体会在此红，合并预算因此
+    被真正卡死。
+    """
+    await boot(dut, "budget_combined.hex")
+    for i in range(28):
+        dut.dmem[i].value = i + 1
+
+    vregs_final = {
+        1: 0x00000004000000030000000200000001,
+        2: 0x00000008000000070000000600000005,
+        3: 0x0000000C0000000B0000000A00000009,
+        4: 0x000000100000000F0000000E0000000D,
+        5: 0x00000014000000130000001200000011,
+        6: 0x00000018000000170000001600000015,
+        7: 0x0000001C0000001B0000001A00000019,
+    }
+    regs_final = {i: i - 9 for i in range(10, 23)}
+    await run_cycles(dut, 31)
+    check_vregs(dut, vregs_final)
+    check_regs(dut, {k: v for k, v in regs_final.items() if k != 22})
+    assert read_reg(dut, 22) == 0, "第 31 拍 x22 不应已写回（q-only 变异体会红）"
+    await run_cycles(dut, 1)
+    check_regs(dut, regs_final)
+    check_vregs(dut, vregs_final)
+    check_dmem(dut, {i: i + 1 for i in range(28)})
+
+
+@cocotb.test()
+async def test_vec_flush(dut):
+    """taken 冲刷杀死错误路径向量指令（vec_flush.hex）：队列无幽灵条目。
+
+    预置 dmem[0..3] = {9,9,9,9}（错误路径 VLE 若漏杀会读到非零，vregs[1]
+    不再全 0，污染可见）：
+      PC=0  00100093  ADDI x1, x0, 1
+      PC=4  00100113  ADDI x2, x0, 1
+      PC=8  00208663  BEQ x1, x2, +12   （taken → PC20）
+      PC=12 0000008B  VLE32 v1, 0(x0)   （错误路径）
+      PC=16 0010180B  VSE32 v1, 16(x0)  （错误路径）
+      PC=20 0DE00193  ADDI x3, x0, 222
+      PC=24 0000006F  JAL x0, 0
+
+    逐拍推导（M2 前端 = M1b 固化，与 flush_probe 同构）：
+      d1/d2 ADDI 的 x1/x2 由 forwarding 接住，零停顿；BEQ 是第 3 条：
+      IF c3 / ID c4 / EX c5，e5 决议 taken 并冲刷。
+      c5 时错误路径 VLE 正在 ID：vec_issue 被 ex_taken 抑制，绝不进队列、
+      不置记分板；错误路径 VSE 只出现在 IF，随 e5 冲刷一起消失。
+      契约出处：02 票锁定的「冲刷优先于发射」（RTL 的
+      `vec_issue = id_is_vec && !id_stall && !ex_taken`；与 M1「flush
+      优先于 stall」同源），错误路径向量指令不得进队列/置记分板。
+      目标 PC20 从 c6 取指，ID c7 / EX c8 / MEM c9 / WB e10 → x3=222。
+    **N = 10**（票面参考 13 是 M1a 全停顿档的值；M2 固化 M1b 规则，
+    与 test_flush_kills_side_effects 的 N=10 同源，实跑校准后记录）。
+    跑完 N 拍后再多跑 10 拍：若冲刷漏杀、幽灵条目在 N 之后才退休，
+    这 10 拍里 vregs[1]/dmem[4..7] 会变非零——只断言 N 拍状态会漏检。
+    """
+    await boot(dut, "vec_flush.hex")
+    for i in range(4):
+        dut.dmem[i].value = 9
+
+    await run_cycles(dut, 9)
+    assert read_reg(dut, 3) == 0, "第 9 拍 x3 不应已写回"
+    check_vregs(dut, {v: 0 for v in range(8)})
+    assert int(dut.dmem[4].value) == 0, "第 9 拍错误路径 VSE 不应写 dmem"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 1, 2: 1, 3: 222})
+    check_vregs(dut, {v: 0 for v in range(8)})
+    check_dmem(dut, {0: 9, 1: 9, 2: 9, 3: 9,
+                     4: 0, 5: 0, 6: 0, 7: 0})
+
+    await run_cycles(dut, 10)  # 排空：任何幽灵条目都该在这 10 拍内退休
+    check_regs(dut, {1: 1, 2: 1, 3: 222})
+    check_vregs(dut, {v: 0 for v in range(8)})
+    assert int(dut.dmem[4].value) == 0, "冲刷后不得有迟到 VSE 写 dmem"
+
+
+@cocotb.test()
+async def test_mac_loop(dut):
+    """dot-product kernel 的 M2 形态（mac_loop.hex）：两轮循环 + 回标量。
+
+    预置 dmem[0..3]={1,2,3,4}、[4..7]={5,6,7,8}（A 的两个 4 元 chunk）；
+    dmem[8..11]={1,1,1,1}、[12..15]={2,2,2,2}（B 的两个 chunk）。程序：
+      PC=0  ADDI x1,x0,0     A 指针
+      PC=4  ADDI x2,x0,32    B 指针
+      PC=8  ADDI x4,x0,2     循环计数
+      PC=12 ADDI x5,x0,64    输出指针
+      PC=16 VXOR v3,v3,v3    累加器清零
+      PC=20 VLE32 v1,0(x1)   循环头
+      PC=24 VLE32 v2,0(x2)
+      PC=28 VMAC v3,v1,v2
+      PC=32 ADDI x1,x1,16
+      PC=36 ADDI x2,x2,16
+      PC=40 ADDI x4,x4,-1
+      PC=44 BNE x4,x0,-24    回 PC20
+      PC=48 VSE32 v3,0(x5)
+      PC=52 LW x6,0(x5)
+      PC=56 LW x7,4(x5)
+      PC=60 LW x8,8(x5)
+      PC=64 LW x9,12(x5)
+      PC=68 JAL x0,0
+
+    期望手算：acc = {1*1+5*2, 2*1+6*2, 3*1+7*2, 4*1+8*2} = {11,14,17,20}；
+    vregs[3] = 0x00000014000000110000000E0000000B；dmem[16..19] 相同；
+    x6..x9 = 11/14/17/20；x1=32、x2=64、x4=0、x5=64。
+
+    票面 PC=44 的 BNE 编码 `FE411EE3` 按 B-type 位序解出来是
+    `BNE x2,x4,-4`（不是注释声称的字段），按汇编语义修正为 `FE0214E3`；
+    PC=48 的 VSE `0002900B` 的 vs 字段也是 0，按 v3 修正为 `0032900B`。
+    两处都是编码算术错，语义以本 docstring 的汇编为准。
+
+    逐拍 trace（实跑 VCD 校准；复位期两拍不计入，e1 = 复位释放后第一个沿）：
+      第一轮：
+        VXOR v3    发射 e6、lanes c7–c10、退休 e11
+        VLE32 v1   发射 e7、lanes c11–c14、退休 e15
+        VLE32 v2   发射 e8、lanes c15–c18、退休 e19
+        VMAC v3    在 ID 停 c9–c19（等 sb[v1]/sb[v2] 清位），发射 e20、
+                   lanes c21–c24、退休 e25
+        BNE        EX c25 决议 taken、e25 冲刷；第一轮取进 ID 的 VSE 被杀死，
+                   pc 回 20
+      第二轮：
+        VLE32 v1   发射 e27、lanes c28–c31、退休 e32
+        VLE32 v2   发射 e28、lanes c32–c35、退休 e36
+        VMAC v3    在 ID 停 c29–c36（v1/v2 清位后）→ 发射 e37、
+                   lanes c38–c41、退休 e42
+        BNE        EX c42 决议 not taken，顺序落到 VSE
+        VSE32 v3   发射 e43、lanes c44–c47（dmem[16..19] 写沿 e44–e47）、
+                   退休 e48
+      收尾：
+        LW x6..x9 在 ID 被 pending_vec_mem 钉住 c44–c48（VSE 退休 e48 后
+                   c49 才放行），依次在 e52/e53/e54/e55 写回。
+    **N = 55**（x9=20 的写回沿；票面 60–90 只是粗略量级，以 VCD 校准为准）。
+    若 loop 控制错（BNE 编码/偏移/指针更新），架构状态先红；若 barrier 缺失，
+    LW 会提前读到 VSE 未写的旧值（x6..x9 错）；若记分板缺失，两轮 VMAC 的
+    RAW 会读到旧 v1/v2（acc 错）。
+    """
+    await boot(dut, "mac_loop.hex")
+    for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 1, 1, 1, 1, 2, 2, 2, 2]):
+        dut.dmem[i].value = v
+
+    vregs_final = {
+        0: 0,
+        1: 0x00000008000000070000000600000005,
+        2: 0x00000002000000020000000200000002,
+        3: 0x00000014000000110000000E0000000B,
+        4: 0, 5: 0, 6: 0, 7: 0,
+    }
+    regs_final = {1: 32, 2: 64, 4: 0, 5: 64,
+                  6: 11, 7: 14, 8: 17, 9: 20}
+    dmem_final = {16: 11, 17: 14, 18: 17, 19: 20}
+    await run_cycles(dut, 54)
+    check_vregs(dut, vregs_final)
+    check_dmem(dut, dmem_final)
+    check_regs(dut, {k: v for k, v in regs_final.items() if k != 9})
+    assert read_reg(dut, 9) == 0, "第 54 拍 x9 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, regs_final)
+    check_vregs(dut, vregs_final)
+    check_dmem(dut, dmem_final)
+
+
+@cocotb.test()
+async def test_decouple_probe(dut):
+    """解耦重叠探针（decouple_probe.hex）：标量被向量 lane 窗口掩盖。
+
+    boot 后直写 vregs（复位清 vregs，必须在 boot 之后）：v1={1,2,3,4}、
+    v2={1,1,1,1}、v3={5,6,7,8}、v4=0、v5={2,2,2,2}、v6={1,1,1,1}。
+    票面预置把 v1/v2 写反了（v1={1,1,1,1}、v2={1,2,3,4}），按期望
+    {6,8,10,12}=1..4 + 1×{5..8} 与 VMAC 语义校正为上面的映射。
+      PC=0  0031208B  VMAC v1, v2, v3
+      PC=4  0062A20B  VMAC v4, v5, v6   （与上一条完全独立）
+      PC=8..36 8 条 ADDI x10..x17 = 1..8
+      PC=40 0010100B  VSE32 v1, 0(x0)
+      PC=44 0000006F  JAL x0, 0
+
+    逐拍推导：
+      VMAC1：IF c1 / ID c2 / e2 发射（sb[v1] 置）；lanes c3–c6，
+             e6 完成、e7 退休（sb[v1] 清）。
+      VMAC2：IF c2 / ID c3 / e3 发射（独立，无停顿）；lanes c7–c10，
+             e10 完成、e11 退休。
+      8 条 ADDI：IF c3..c10，向量已入队，标量不等——x10..x17 分别在
+             e7..e14 写回。这些写回沿全部落在向量执行窗口内。
+      VSE：IF c11 / ID c12；sb[v1] 早在 e7 已清 → 无停顿，e12 发射；
+           后端在 VMAC2 之后空闲，c13 启动 lanes c13–c16，dmem 写
+           e13–e16。
+    **N = 16**（最后 lane 的 dmem 写沿 e16）。
+    **串行化上界（docstring 必写）**：向量部分单独跑（VMAC1/VMAC2/VSE）
+    时 VSE 停到 c8 才发射，lanes c11–c14，N_vec=14；若标量完全不能与
+    向量重叠，再串行接 8 条 ADDI 各 1 拍 → 上界 14+8=22。实测 16 < 22，
+    省 6 拍。这是 M2 唯一的量化收益声明口径——**它是重叠省拍账，不是
+    性能对比声明**（标量 ISA 无 MUL，不存在公平的标量 dot-product 基线；
+    两档对比是档位二的事）。
+    教学点：ID 停顿会冻结整个前端，所以只有放在「无停顿发射的向量指令」
+    后面的独立标量才能被掩盖；把标量放在会 RAW 停顿的向量链后面得不到
+    任何重叠。
+    """
+    await boot(dut, "decouple_probe.hex")
+    dut.vregs[1].value = 0x00000004000000030000000200000001
+    dut.vregs[2].value = 0x00000001000000010000000100000001
+    dut.vregs[3].value = 0x00000008000000070000000600000005
+    dut.vregs[4].value = 0
+    dut.vregs[5].value = 0x00000002000000020000000200000002
+    dut.vregs[6].value = 0x00000001000000010000000100000001
+
+    vregs_final = {
+        1: 0x0000000C0000000A0000000800000006,
+        2: 0x00000001000000010000000100000001,
+        3: 0x00000008000000070000000600000005,
+        4: 0x00000002000000020000000200000002,
+        5: 0x00000002000000020000000200000002,
+        6: 0x00000001000000010000000100000001,
+        7: 0,
+    }
+    regs_final = {10: 1, 11: 2, 12: 3, 13: 4,
+                  14: 5, 15: 6, 16: 7, 17: 8}
+    await run_cycles(dut, 15)
+    check_vregs(dut, {1: vregs_final[1], 4: vregs_final[4]})
+    check_dmem(dut, {0: 6, 1: 8, 2: 10})
+    assert int(dut.dmem[3].value) == 0, "第 15 拍 dmem[3] 不应已写入"
+    check_regs(dut, regs_final)
+    await run_cycles(dut, 1)
+    check_vregs(dut, vregs_final)
+    check_dmem(dut, {0: 6, 1: 8, 2: 10, 3: 12})
+    check_regs(dut, regs_final)

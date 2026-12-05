@@ -341,7 +341,7 @@ M2 第三票（03）：m2 核支持第二条自定义向量指令 VSE32，并让
 
 ### 里程碑
 
-M2 第四票（04）完成：m2 核补齐 VMAC（vd[i] += vs1[i]*vs2[i]，M3 命令流复用目标）与 VXOR（vd[i] = vs1[i]^vs2[i]，清零惯用法）；记分板的 RAW（两源）与 WAW（目的）停顿被 5 项定向测试卡死。`make CORE=m2` 39/39 全绿，三档标量基线不动。公开仓库 commit `18800c9`（未推送）；Windows 快照 md5 与 WSL 终态一致。
+M2 第四票（04）完成：m2 核补齐 VMAC（vd[i] += vs1[i]*vs2[i]，M3 命令流复用目标）与 VXOR（vd[i] = vs1[i]^vs2[i]，清零惯用法）；记分板的 RAW（两源）与 WAW（目的）停顿被 5 项定向测试卡死。`make CORE=m2` 39/39 全绿，三档标量基线不动。公开仓库 commit `18800c9`；2026-12-05 用户确认后推送 `origin/main` = `18800c9`（`39dab4d..18800c9`，含 M2 03 与文档提交）。Windows 快照 md5 与 WSL 终态一致。
 
 ### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
 

@@ -414,3 +414,37 @@ M2 第五票（05）完成：四块硬骨头的定向证明——发射预算满
 - Standards：1 项硬性问题（test_m2.py mode 755→644，已 chmod 修复）；queue_full 的「各停 3 拍」表述与 test docstring 不一致（VLE5 实为 2 拍，已改）；N−1/N 预期块重复（已抽 `*_final` 字典并只在 N−1 断言差值）；DEVNOTES/票面 Comments 待补（本条与票面已补）。
 - Spec：发现 queue_full 未真正卡死合并预算（q-only 变异体全绿）——已补 budget_combined + 变异体实测；vec_flush docstring 缺 02 票契约出处（已补）；两处指令字勘误与 decouple 预置对调确认正确；「不是加速比」改为「不是性能对比声明」，满足票面「不出现该字样」的字面验收。
 
+## 2026-12-05 · M2 06 完成（周期观测文档 + 规划回写 + M2 闭环）
+
+### 里程碑
+
+M2 六票全部完成：公开周期观测文档落地，ADR-0001 / GLOSSARY / LoomNPU 的 M2 悬置项回写为已确认，四档 clean 回归全绿，公开仓库审计通过。M2 现在可仿真、可回归、可讲解，并留下第一批解耦观测真数据。
+
+### 重要数据（2026-12-05 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- clean 回归：m0 **15/15**（1752.02 ns）、m1a **22/22**（3660.02 ns）、m1b **26/26**（3320.03 ns）、m2 **44/44**（7420.04 ns）；四档均 0 fail / 0 skip，日志无 warning（只有 cocotb 提示 pytest 未安装的 INFO）。
+- 标量等价性：26 项复用测试中 25 项有精确周期断言，M2 与 M1b 的 N 全部一致；`loop.hex` 两边都是 **28**。
+- 向量实测 N（沿用 02–05 票校准值）：vle_basic **7** / vle_offset **10** / vle_two **11** / vse_basic **12** / barrier_scalar_after_vec **19** / barrier_vec_after_scalar **10** / barrier_lw_after_vse **17** / vmac_single **26** / vxor_zero **18** / vmac_raw_chain **24** / waw_probe **18** / vmac_source_order **32** / queue_full **31** / budget_combined **32** / vec_flush **10** / mac_loop **55** / decouple_probe **16**。
+- 解耦省拍账：decouple_probe **N=16**，向量部分单独运行 N_vec=14，串行接 8 拍标量工作的上界 **22**，省 **6** 拍；这是重叠省拍账，不是加速比。
+- 审计：`git ls-files` 仅 README / .gitignore / rtl / tb / docs；无 sim_build、VCD、results.xml、pyc 入库；RTL/testbench/hex 逻辑相对 M2 05 零改动；core_m2.sv 无 debug 端口、无硬件周期计数器、无 `$display`/`$finish`；16 处 `ponytail:` 注释；42 个 hex fixture 在 README 全覆盖；公开文档无票号、私有 tracker、私有路径或 AI 脚手架引用。
+
+### 实现方法
+
+- 新增 `docs/m2-cycle-observation.md`：按 M1 文档结构记录编码、周期口径、25 项标量等价表、17 个向量/停顿程序、decouple 逐拍 trace、RAW/barrier/预算三类停顿、mac_loop 校准 trace、环境版本与复现命令。
+- 公开 README 从 M1 更新到 M2：进度、徽章、微架构图、快速开始、仓库结构与文档链接同步为 44/44；新增 `make CORE=m2`。
+- 规划回写：ADR-0001 只追加「M2 开工确认（2026-11-28）」，原边界决策未改；GLOSSARY 增加 lane / instruction queue / scoreboard / ROB / retire 并更新 custom vector extension 与 M2；LoomNPU.md 将 M2 四项悬置参数移入已确认，M3 / 档位二三四与简历占位符原样保留。
+- 清理 `tb/hex/README.md` 中 8 处票面 / 父 spec 过程叙述，改为公开的技术说明；没有改任何 fixture 机器码或测试断言。
+
+### 踩坑与修复
+
+- Windows 外层 shell 把 `wsl.exe -lc '...'` 里的循环变量与命令替换展开掉，导致首轮回归命令变成 `bash: l exit=`；改为不含 shell 变量的显式四条命令后四档全绿。
+- 公开 README 原写「43/43」但 M2 05 终值是 44/44，且仍标 M2 进行中；按本轮实跑修正徽章、进度与结构图。
+- 新文档初稿在 decouple 省拍段写「8 条 ADDI 中 6 条落在窗口内」，但 trace 显示 8 条写回都在窗口内；改成「8 拍标量工作中 6 拍被窗口吸收、2 拍把终点从 e14 推到 e16」，与逐拍表一致。
+- 公开文档初稿残留「票面曾给出 60–90」；code-review Standards 轴指出这既泄露私有 tracker 语境又引入未实跑量级，已删除，只保留实测 N=55 与 VCD 校准方法。
+- Windows 编辑 / 复制使新文档 mode 变成 755；公开 Markdown 统一 `chmod 644`，RTL/testbench/hex 保持 755。
+
+### code-review 双轴
+
+- Standards：发现 1 项公开文档硬违规（私有票面引用 + 未实跑量级），已修复；无 baseline smell。
+- Spec：初稿 2 项（私有票面 / 60–90 量级残留；decouple 正文把「6 拍被吸收」误写成「6 条 ADDI 落在窗口内」），均已修复；复核确认其余 N、25 项标量周期、16<22 省 6 拍、规划功能保留与公开文档清洁度全部通过，遗留 0 项。
+

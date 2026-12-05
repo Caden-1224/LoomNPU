@@ -372,3 +372,45 @@ M2 第四票（04）完成：m2 核补齐 VMAC（vd[i] += vs1[i]*vs2[i]，M3 命
 - Standards：采纳 `be_vd_val` 命名（与 be_vs1_val/be_vs2_val 同形）与 32bit 乘法简化；不采纳 op 分派五处合并（五处为不同关注点，显式逐 op 条件可读性高，03 票有同类先例）与 default 分支删除（always_comb 防 latch，VSE 也走该分支）。
 - Spec：确认两处指令字勘误正确、RTL 无行为错误；发现并补齐 vs1/vs2 覆盖缺口（38→39 项）；vxor_zero 的 dmem[4..7] 哨兵属测试可观测性补强（终值期望不变，docstring/README 已注明）。
 
+## 2026-12-05 · M2 05 完成（发射预算 / 冲刷 / MAC 循环 / 解耦探针）
+
+### 里程碑
+
+M2 第五票（05）完成：四块硬骨头的定向证明——发射预算满（q_count+rob_count==4）、taken 冲刷杀死未发射向量指令、dot-product kernel（mac_loop）端到端、以及解耦重叠探针（标量被向量 lane 窗口掩盖）。`make CORE=m2` **44/44** 全绿（04 票 39 项 + 本票 4 项 + 合并预算补充 1 项），三档标量基线不动。本票零 RTL 改动。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- m2 clean build：**44/44 PASS，0 fail / 0 skip，无 Verilator warning**。
+- 冻结基线：m0 **15/15**、m1a **22/22**、m1b **26/26**，0 fail / 0 skip。
+- 实测 N（VCD 校准，复位两拍不计入）：queue_full **31**、vec_flush **10**、mac_loop **55**、decouple_probe **16**、budget_combined **32**。
+- 省拍账：decouple_probe 16 < 串行化上界 22，省 6 拍（重叠省拍账，非性能对比声明）。
+- 波形核对：queue_full 的 q+rob 逐拍 4/4/4，VLE5 停 2 拍、VLE6/7 各停 3 拍，发射 e8/e12/e16；vec_flush 冲刷拍 ex_taken=1、vec_issue=0、sb/q 全程 0；decouple_probe 的 x10..x17 写回 e7–e14 全在向量窗口 c3–c16 内，VSE e12 发射、e13–e16 写 dmem；budget_combined 的真实 RTL 下 ADDI13 在 e32 写回。
+- mac_loop trace：VXOR e6/e11；VLE1 e7/e15；VLE2 e8/e19；VMAC1 停 c9–c19、e20/e25；BNE taken e25；VLE1 e27/e32；VLE2 e28/e36；VMAC2 停 c29–c36、e37/e42；BNE not taken e42；VSE e43、写 e44–e47、退休 e48；LW x6..x9 被 pending 钉住 c44–c48、写回 e52–e55 → N=55。
+- md5（WSL 提交 197e195 终态，Windows 快照同值）：`test_m2.py` `06a05fb5…`、`tb/hex/README.md` `b12a3d1a…`、queue_full `055bdb24…`、vec_flush `83bbfa0d…`、mac_loop `8eca865f…`、decouple_probe `6fdfdc8c…`、budget_combined `70ab79ec…`、公开 README `f4d37333…`（WSL 独有）；`core_m2.sv` 未改，`0d5452c4…`。
+
+### 实现方法
+
+- 本票零 RTL 改动；四块行为都是既有队列/记分板/ROB/barrier/冲刷逻辑的涌现。
+- queue_full：7 条独立 VLE 写 v1..v7，用 q+rob 合并预算卡死第 5 条；精确周期从预算逐拍表推导，VCD 复核。
+- budget_combined（补充片）：7 条 VLE + 13 条标量 ADDI。queue_full 的 N=31 由单后端 4-lane 串行化决定，q-only 变异体的提前发射被隐藏；标量尾巴把前端早一拍放行转化为最后一条标量的写回沿（e32 vs e31），使合并预算可架构观测。用 RTL 变异体（`vec_inflight` → `q_count`）实测：queue_full 仍 PASS、budget_combined 在 e31 的 x22 断言 FAIL；随后恢复 RTL 并复核 md5。
+- vec_flush：taken 分支冲刷槽里放 VLE（随后 VSE 在 IF），断言 vregs/dmem 无污染，N 后再跑 10 拍查迟到退休；docstring 写明 02 票「冲刷优先于发射」契约出处。
+- mac_loop：两轮 dot-product（VLE×2 + VMAC + 指针 ADDI + BNE），结果 VSE 回 dmem，再用 4 条 LW 回标量；先架构断言跑通，再用 VCD 找 x9=20 的边沿得 N=55，补两边夹逼与 trace 表。
+- decouple_probe：两条独立 VMAC 后接 8 条 ADDI；标量写回沿全部落在向量 lane 窗口内。省拍口径 16 < 22，省 6 拍。
+
+### 踩坑与修复
+
+- 票面 mac_loop 两处编码错：`FE411EE3` 解出 BNE x2,x4,-4（rs1/rs2/imm 全不对），按 BNE x4,x0,-24 修正 `FE0214E3`；`0002900B` 的 vs=0，按 VSE32 v3 修正 `0032900B`。票面的「已拼好、不要重新推导」不能代替逐字段重算。
+- 票面 decouple_probe 预置与期望不自洽：v1={1,1,1,1}、v2={1,2,3,4} 与期望 {6,8,10,12} 对不上；按 VMAC 语义反推应为 v1={1,2,3,4}、v2={1,1,1,1}、v3={5,6,7,8}。保持期望、改预置。
+- vec_flush 票面 N=13 是 M1a 全停顿档的值；M2 固化 M1b，N=10。先按推导写 10，实跑通过后记录勘误。
+- mac_loop 票面 N 量级 60–90，实跑 55；以 VCD 校准为准，不按粗略区间放宽断言。
+- mac_loop 首版测试把 v1/v2 期望写成 0，实跑红（v1={5,6,7,8}）——程序自己 VLE 载入，不能按「只有 acc 非零」想当然。
+- queue_full 的 N 不能区分 q 与 q+rob：单后端饱和隐藏发射沿差异。补充 budget_combined 并用变异体实测红/绿，才真正卡死合并预算（code-review Spec 轴发现，04 票同类覆盖缺口 38→39 的教训再现）。
+- VCD 时间戳 1ps 且 t=0 有时钟初始伪沿；复位两拍要剔除，用 scoreboard/q_count 的首次变化对齐 e1。Verilator 默认不 dump dmem/imem，VSE 写窗口改用 be_head_store/be_word/be_lane_rdata。
+- Windows 外层 shell 会吃掉 `wsl.exe -lc '...'` 里的 `$c` 与 `4'd4` 的单引号；循环变量改显式命令，改 RTL 用 Write 落盘的 Python 脚本。
+- Windows 编辑工具把 `tb/test_m2.py` 的 mode 改成 644；收尾 `chmod 755`（test_m2.py 与所有 hex），`tb/hex/README.md` 保持 644。
+
+### code-review 双轴
+
+- Standards：1 项硬性问题（test_m2.py mode 755→644，已 chmod 修复）；queue_full 的「各停 3 拍」表述与 test docstring 不一致（VLE5 实为 2 拍，已改）；N−1/N 预期块重复（已抽 `*_final` 字典并只在 N−1 断言差值）；DEVNOTES/票面 Comments 待补（本条与票面已补）。
+- Spec：发现 queue_full 未真正卡死合并预算（q-only 变异体全绿）——已补 budget_combined + 变异体实测；vec_flush docstring 缺 02 票契约出处（已补）；两处指令字勘误与 decouple 预置对调确认正确；「不是加速比」改为「不是性能对比声明」，满足票面「不出现该字样」的字面验收。
+

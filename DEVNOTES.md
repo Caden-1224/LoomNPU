@@ -708,7 +708,7 @@ M3 最后两票合并完成：新增 4 个命令流边界探针（taken 冲刷�
 - 定向测试实跑：`make CORE=m3 TESTCASE=test_job_decouple`，`TESTS=1 PASS=1 FAIL=0 SKIP=0`，仿真时间 **1380.00 ns**。
 - 六个 Python 测试模块执行 `python3 -m py_compile`，全部成功；`git diff --check` 无 whitespace 错误。
 - 两份 README 均为 **318 行**；相对链接全部存在，代码围栏配对，私有 tracker / 私有路径 / AI 引用扫描无命中。
-- 公开仓库 commit：`6775442`（双语重写）、`648ebda`（技术契约与措辞收紧）。**未推送**，等待用户明确确认。
+- 公开仓库 commit：`6775442`（双语重写）、`648ebda`（技术契约与措辞收紧）。2026-12-06 经用户明确确认后推送 `origin/main`，本地 `HEAD`、`origin/main` 与远端 `main` 均为 `648ebda5105aeeee4683ff160cc77253c6a8f149`。
 - README md5（提交后实查）：英文 `756658538e58896fd00dff192329f00e`；中文 `7252b5642d8cf9f301b3853d81f1a904`。
 
 ### 实现方法
@@ -728,5 +728,30 @@ M3 最后两票合并完成：新增 4 个命令流边界探针（taken 冲刷�
 
 ### 收尾
 
-- 文档提交前未改动 RTL 或测试逻辑；无推送动作，等待用户确认。
+- 文档提交前未改动 RTL 或测试逻辑；2026-12-06 用户明确确认后执行 `git push origin main`，`git status --short --branch` 显示 `main...origin/main` 无 ahead/behind。
 
+
+## 2026-12-06 · 档位二 spec + 4 张实现票发布（规划会话）
+
+### 里程碑
+
+M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec + /to-tickets 产出档位二（参数化两档 + MUL 公平基线 + dot16 加速比）spec 与 4 张线性实现票，发布于 `.scratch/s2-parameterized-tiers/`（spec.md + issues/01–04，ready-for-agent，写给低级模型的详细票面）。四项悬置决策批量确认（全按推荐）：① 原地参数化 core_m2.sv（VECTOR_EN 默认 1 + generate 剥离，新 CORE=m2s）；② 只加 MUL（RV32M 最小子集，EX 单周期）；③ 16 元素新孪生 fixture（同数据同结果写 dmem 字 32）；④ 4 票线性链 01 参数化骨架→02 MUL→03 dot16 对比→04 文档回写闭环。测试缝确认不变：唯一核顶层缝。
+
+### 重要数据（本会话实跑核验，非估算）
+
+- WSL 公开仓库 `/home/caden/work/LoomNPU` HEAD `919e7d5` == origin/main（git log 实查）；Windows 私有 HEAD `7687e4c`，工作树干净。
+- 快照 md5 对齐实查：core_m2.sv `0d5452c44a668ea0a8b446303b18ab03`、test_m2.py `06a05fb5710b17698a155572fdfbbd67`、test_m1b.py `e9dd9abf89b34717ce4e55e9045bdccf`、common.py `fac9906af49701630e4bebff654c43e2` 两侧一致；tb/Makefile 仅 CRLF 差异（Windows 侧 `tr -d '\r'` 后 md5 `0ce5326ac306a640510883fd7c0dfa97` 与 WSL 一致）。
+- cocotb 1.9.2 测试发现机制实查源码：`RegressionManager._discover_tests` 自动发现扫 `vars(module)` 中的 Test 实例 → test_m2s.py `from test_m1b import *` 复用 26 项可行（01 票关键假设，已验证写入票面）。
+- test_m1b.py 夹逼风格实查：55 处 run_cycles、逐项「N−1 不应已写回」断言 → 导入复用 = 逐拍等价强断言成立。
+- 票面参考 N（手算，待实跑校准）：dot16_scalar ≈182（133+3+16 load-use+15×2 冲刷）、dot16_vector ≈93（mac_loop 55 锚点 +2×17 稳态轮 + 归约尾巴）；加速比参考 ≈1.96×，仅量级预期。
+
+### 实现方法
+
+- 票面沿用 M3 格式：锁死契约（generate 搬移清单 + 六根耦合线 + dmem 单 always_ff 驱动契约）、预拼指令字（01 票 2 fixture、02 票 6 fixture、03 票 2 fixture 共 36+26+14 条静态指令逐字段给出）、参考 trace、变异体建议、执行环境事实、受阻处理。
+- 03 票孪生 kernel：a[i]=i+1、b[i]=16−i，和 816；向量 v3 终值 = 逐 lane 跨轮累加 {200,208,208,200}。
+- 诚实口径预锁：加速来源 = 指令数削减（134→43 条动态）+ 解耦重叠，非 lane 并行（逐 lane VMAC 吞吐 1 MAC/拍 = 标量 MUL）；向量档 IPC 更低须写明；只报周期数比。
+
+### 踩坑与修复
+
+- 票面手算错误在写作期被抓：v3 期望误写为逐 chunk 和 {140,268,268,140}，VMAC 语义是逐 lane 跨轮累加，正确为 {200,208,208,200}（总和同 816）；spec 与 03 票同步修正。教训沿用 M2 mac_loop：逐 lane 部分积 ≠ 逐 chunk 和 ≠ 归约和，三种「部分积」必须在票面写明是哪一种。
+- 01 票探针初版（VLE rs1=x0）无法卡死译码门缺失（x0 不命中 wb_hit、g_novec 下后端已剥离）；改为 VLE rs1 撞在飞 LW 目的寄存器（幻影 load-use 停 1 拍 → 周期红）+ VSE 哨兵（后端泄漏 → 值红），两条失败模式各卡一种缺陷。

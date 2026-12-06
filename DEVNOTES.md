@@ -448,3 +448,76 @@ M2 六票全部完成：公开周期观测文档落地，ADR-0001 / GLOSSARY / L
 - Standards：发现 1 项公开文档硬违规（私有票面引用 + 未实跑量级），已修复；无 baseline smell。
 - Spec：初稿 2 项（私有票面 / 60–90 量级残留；decouple 正文把「6 拍被吸收」误写成「6 条 ADDI 落在窗口内」），均已修复；复核确认其余 N、25 项标量周期、16<22 省 6 拍、规划功能保留与公开文档清洁度全部通过，遗留 0 项。
 
+## 2026-12-05 · M3 开工决策确认 + spec / 6 票发布（规划会话，无实跑）
+
+### 里程碑
+
+M3（NPU 命令流执行）开工悬置决策经用户批量确认，spec 与 6 张实现票发布于本地 tracker `.scratch/m3-command-stream/`（spec.md + issues/01–06），全部 ready-for-agent。本会话无 RTL/测试改动、无仿真运行；下述公式为手推参考，实测 N 待实现票校准。
+
+### 已确认决策（2026-12-05，用户 AskUserQuestion 批量选择）
+
+- 归约方案：行主序权重 + 内部微操作 VRED（op=3'd4，无 ISA 编码，4 lane 求和单字写）。
+- 生成策略：排空串行（每条微操作等完全退休再发，固定 6 拍/条；不查记分板）。
+- job 期间标量访存：全量钉住（job_active 进 id_mem_barrier / id_vec_stall；轮询 LW 退化为等待，诚实口径入文档）。
+- 票粒度：6 票（01 VSTART+描述符取数+空 job → 02 VRED+单行 matvec → 03 行循环 → 04 块循环+多 job → 05 探针 → 06 文档闭环），线性依赖。
+- 描述符 6 字（in/w/out/K/R/done）、VSTART custom-0 funct3=100 I-type、完成通知轮询、v1–v3 job scratch、256 字存储不扩、量化参数不进描述符。
+
+### 重要数据（已验证部分）
+
+- 票面 59 条预拼指令字用 Node 脚本逐字段反汇编核对，与汇编语义全部一致（0 mismatch）——M2 票面编码错坑的流程化防堵。
+- 周期模型手推公式：done 写沿 F = E0+7+6M，M = R×(2+3K/4)；12 个新 fixture 参考 N（13/19/46/68/139/108/113/85/8/9/136/58）均为手推，**未实跑**，实现票以 VCD 校准为准。
+- 回归基线沿用 M2 闭环实跑值：m0 15/15、m1a 22/22、m1b 26/26、m2 44/44；m3 预期 44+12=56 项。
+
+### 实现方法
+
+- spec 按 to-spec 模板（问题/方案/34 条用户故事/实现决策/测试决策/范围外/补充）；票按 to-tickets 本地模板 + M2 票面详细度（锁死契约、预拼指令字、逐拍参考 trace、实现提示、变异体要求、受阻处理），面向低级模型单上下文执行。
+- 测试缝不变（核顶层单缝 + regs/imem/dmem/vregs）；golden 用测试内 Python 对字面量预置计算；关键停顿项要求 RTL 变异体红/绿实测。
+
+### 踩坑与修复
+
+- 票面起草时 S-type 偏移 16/20/24/28 一度误算 imm[11:5]（16>>5=0 而非 1），反汇编核对前手工重算修正——与 M2 的 imm[5]→bit25 坑同源，核对脚本是必要工序不是可选。
+- 01 票初稿把 vstart_issue 的时序块接线写成「三处分支扩展」，实际只需扩 id_ex 注 bubble 支（IF/ID 走现有正常支），已修正为精确位置清单，防低级模型误接队列压入支。
+
+## 2026-12-06 · M3 01 完成（VSTART + 描述符取数 + 空 job 置标志）
+
+### 里程碑
+
+M3 第一票完成：`make CORE=m3` 新增独立核档，程序发一条 VSTART 提交 6 字描述符，job FSM 用 6 拍取数后写 `done=1`；LW/BEQ 轮询退出。job 期间标量 LW/SW 与程序向量指令在 ID 钉住，标量算术/分支不受 job_active 直接影响。本票不做计算微操作、不做 VRED。公开仓库 commit `f7f8a6e32d94671858c135b40d93d840a83c82b2`；Windows 私有仓库 commit 见本票 Comments（避免在提交内容中写入自身哈希）。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- `make CORE=m3` clean build：**46/46 PASS，0 fail / 0 skip**（44 项 M2 测试原样复用 + 2 项空 job 定向），无 Verilator warning。
+- 冻结基线：m0 **15/15**、m1a **22/22**、m1b **26/26**、m2 **44/44**，全部 0 fail / 0 skip；loop.hex 仍 28 拍。
+- 实测周期（两边夹逼）：empty_job **N=13**（VSTART 发射 e2、取数 e3..e8、done 写 e9、x5 写回 e13）；vstart_after_vec **N=19**（VLE 退休 e7、VSTART 发射 e8、取数 e9..e14、done 写 e15、x5 写回 e19）。与票面参考一致，无需校准。
+- 波形核对：empty_job 的 `job_active` e2 置/e9 落，`jstate` IDLE→FETCH→FLAG→IDLE，`fcnt` 0..5 逐拍，done 写沿 e9；vstart_after_vec 的 VSTART 停 c3–c7、e8 发射，取数 e9..e14、done 写 e15。
+- 变异体红/绿：去掉 `id_mem_barrier` 的 `job_active` 项 → empty_job 在 N−1 拍提前写 x5=1（红）；去掉 VSTART 的向量排空等待 → vstart_after_vec 在 N−1 拍提前写 x5=1（红）。两次均恢复 RTL，恢复后 md5 一致。
+- 指令字逐字段重算：9 条 fixture 指令全部与票面机器码一致（0 mismatch）。44 项复用测试经 AST 对比与 `test_m2.py` 完全一致。
+
+### 实现方法
+
+- `rtl/core_m3.sv`：整文件复制 M2 核，新增 VSTART 译码（custom-0 funct3=100、I-type、uses_rs1=1、不进队列）；ID 级四个启动停顿条件（job_active / q+rob 非空 / 标量访存未排空 / rs1 基址冒险）；job FSM 三态（IDLE/FETCH/FLAG，J_GEN 编码预留）；6 拍描述符取数锁存 6 字；J_FLAG 等 q+rob 全空后写 `done=1` 并清 job_active；全量钉住只进 `id_mem_barrier` 与 `id_vec_stall`，不冻标量算术。
+- `tb/test_m3.py`：复制 M2 全部 44 项，新增 empty_job / vstart_after_vec；断言只读 regs/vregs/dmem 与周期，不读 job FSM 内部信号。done 在轮询 LW 写回前 4 拍置位，N−1 检查点因此断言 `done=1` 且 x5=0，并在 N−4/N−3 额外核对 done 的写沿。
+- `tb/Makefile`：新增 `CORE=m3` 档与独立 `sim_build/m3`；`tb/hex/README.md` 记录 VSTART/描述符格式与两个 fixture 的公开技术说明。
+
+### 踩坑与修复
+
+- 首轮 TDD 红：44 项 M2 测试全绿，2 项新测试因 VSTART 仍为未知 nop 而失败（x5 恒 0），确认测试能抓住缺失功能。
+- 初版 N−1 断言错误地要求整个 dmem 保持旧值，但 done 在 e9 已合法写 1；改为按架构语义检查「x5 未写回、done 已置位」，并增加 e8/e9 与 e14/e15 的写沿夹逼，没有放宽周期断言。
+- Windows 外层 shell 把 `PWD` 带进 WSL，导致首次 make 在 `/mnt/d/...` 上编译；后续显式 `cd /home/caden/work/LoomNPU` 固定实现仓库。
+- code-review Spec 轴发现第 6 个描述符字（done）只被读取、未锁存，违反「6 个字全部取进描述符寄存器」契约；补 `desc_done` 寄存器与 fcnt==5 锁存，复跑 46/46。
+- 编辑/复制造成 Windows 快照 mode 漂移；收尾统一 WSL RTL/testbench/hex 755、Markdown 644。
+
+### code-review 双轴
+
+- Standards：初稿 2 项（测试复制缺 `ponytail:` 标记、hex README 对标量进度表述过宽），均已修复；`J_GEN` 与描述符寄存器按票面明文保留，不作为 speculative scope。无遗留功能问题。
+- Spec：初稿 1 项（第 6 字未锁存），已修复并复核通过；无 scope creep、无其余功能错误，遗留 0 项。
+
+### md5（Windows 快照与 WSL 终态一致）
+
+- `rtl/core_m3.sv` `8adc9952d1f6a4d4f4a8b7f23db90f08`
+- `tb/Makefile` `0ce5326ac306a640510883fd7c0dfa97`
+- `tb/test_m3.py` `4e9c8846aa351040de7c24fc8082c316`
+- `tb/hex/README.md` `10ae768167753144d65917be8e8085ca`
+- `tb/hex/empty_job.hex` `41cbac8e6fba6be7dcd092296ed6ced2`
+- `tb/hex/vstart_after_vec.hex` `c38e97fa006ad80b9e29101245f2c424`
+

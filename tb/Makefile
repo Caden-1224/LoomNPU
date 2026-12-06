@@ -1,7 +1,7 @@
-# M0 / M1 / M2 选档：一次仿真只编一个核，testbench 的观测缝不变。
+# M0 / M1 / M2 / M3 选档：一次仿真只编一个核，testbench 的观测缝不变。
 # 核文件顶层模块同名 core_top、端口与观测数组（regs / imem / dmem / pc，
-# m2 另有 vregs）一致，所以 test_m0 / test_m1a / test_m1b / test_m2 共用
-# common.py，换核只改这一行变量。
+# m2 起另有 vregs）一致，所以 test_m0 / test_m1a / test_m1b / test_m2 /
+# test_m3 共用 common.py，换核只改这一行变量。
 SIM ?= verilator
 TOPLEVEL_LANG ?= verilog
 TOPLEVEL = core_top
@@ -12,13 +12,15 @@ EXTRA_ARGS += --trace
 #             用 FORWARD 参数区分）。m1b 档在下面用 -GFORWARD=1 编译。
 #       m2  = M2 核骨架：M1b 标量前端固化（rtl/core_m2.sv，forwarding 恒开、
 #             不再有参数；vregs 观测数组本档起出现，向量后端 M2 02 票起叠加）。
+#       m3  = M3 命令流核（rtl/core_m3.sv）：复用 M2 标量前端与向量后端，
+#             增加 VSTART / 描述符取数 / job FSM；本档起可验证空 job 闭环。
 # 选未知档由上面的 $(error) 拦住，不会静默跑回 m0 冒充绿色回归。
 CORE ?= m0
-ifneq ($(filter m0 m1a m1b m2,$(CORE)),$(CORE))
-$(error CORE 只能是 m0 / m1a / m1b / m2，当前为 '$(CORE)')
+ifneq ($(filter m0 m1a m1b m2 m3,$(CORE)),$(CORE))
+$(error CORE 只能是 m0 / m1a / m1b / m2 / m3，当前为 '$(CORE)')
 endif
 
-VERILOG_SOURCES = $(PWD)/../rtl/$(if $(filter m0,$(CORE)),core_top,$(if $(filter m2,$(CORE)),core_m2,core_m1)).sv
+VERILOG_SOURCES = $(PWD)/../rtl/$(if $(filter m0,$(CORE)),core_top,$(if $(filter m2,$(CORE)),core_m2,$(if $(filter m3,$(CORE)),core_m3,core_m1))).sv
 MODULE = test_$(CORE)
 
 # 每档一个构建目录：cocotb 的构建依赖只有 VERILOG_SOURCES，MODULE 与编译参数变了

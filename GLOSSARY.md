@@ -38,12 +38,28 @@ _Avoid_: 完成（complete 是后端执行完，不等于退休）
 
 
 **Descriptor（描述符）**:
-内存中描述一层计算的数据结构（输入/权重/输出地址、维度、量化参数），由运行时填写、命令流状态机消费。字段格式在 M3 开工时定义。
+内存中描述一层计算的数据结构，由运行时填写、命令流状态机消费。本项目采用 6 字 matvec 描述符：in_base / w_base / out_base / K / R / done，均为 32bit 字，地址按字节计；字段契约见 ADR-0002。
 _Avoid_: command buffer、命令包（指代本结构时）
 
 **Command stream execution（命令流执行）**:
-NPU 式工作模式：硬件状态机按描述符自动遍历存储完成整层计算，复用向量 MAC 通路，CPU 只提交与等待完成。参考 ARM Ethos-U 命令流与 NVIDIA NVDLA job 提交模型；业界通用 NPU 形态，非 Coral NPU 特征。
+NPU 式工作模式：硬件状态机按描述符自动遍历存储完成整层计算，复用向量 MAC 通路，CPU 提交 job；等待期间独立标量算术/分支可前进，访存与程序向量受 barrier 限制。M3 已实现；参考 ARM Ethos-U 命令流与 NVIDIA NVDLA job 提交模型，业界通用 NPU 形态，非 Coral NPU 特征。
 _Avoid_: 指令驱动（指代本模式时）
+
+**VSTART**:
+启动命令流 job 的自定义指令，采用 custom-0 opcode、funct3=100、I-type 布局，rd 字段为 0；以 rs1 + imm 给出描述符字节地址。
+_Avoid_: 启动向量指令（它不进入向量 instruction queue）
+
+**VRED**:
+把向量寄存器的四个 lane 求和并写成一个输出字的内部微操作，没有 ISA 编码。它复用既有后端与 ROB，不构成独立计算数据通路。
+_Avoid_: 归约指令（本项目没有对外暴露的 VRED 编码）
+
+**Job**:
+从一次描述符提交到 done 置位的硬件自主执行过程，包含描述符取数与按行生成的向量微操作；不等同于单条向量指令。
+_Avoid_: 命令包、一次 VLE（指代完整 job 时）
+
+**Done flag**:
+描述符第 5 个字表示的完成标志，由软件写 0、硬件在 job 完成后写 1，供软件轮询。
+_Avoid_: 中断状态（当前完成通知采用轮询，不用中断）
 
 ## Milestones
 
@@ -57,4 +73,4 @@ _Avoid_: 指令驱动（指代本模式时）
 解耦向量后端（指令队列 + 记分板 + 按序退休），即规划文档的档位一。VLEN=128、v0–v7、VLE32 / VSE32 / VMAC / VXOR 与 custom-0 编码已确认；队列 / ROB 深度均为 4，采用合并发射预算。四档回归与周期观测已闭环。
 
 **M3**:
-NPU 命令流模式：描述符 + 硬件状态机自主执行整层计算，档位三的硬件前置。描述符格式与完成通知方式此时才定。
+NPU 命令流模式：描述符 + 硬件状态机自主执行整层计算，档位三的硬件前置。VSTART、6 字 matvec 描述符、VRED 与 done 轮询已实现，五档 clean 回归 15 / 22 / 26 / 44 / 56 全绿；实测数据见 `docs/m3-cycle-observation.md`。

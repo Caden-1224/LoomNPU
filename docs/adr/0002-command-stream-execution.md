@@ -13,3 +13,23 @@ M2 之后的向量后端是纯指令驱动的：软件逐条发射向量指令�
 - 描述符格式 / 完成通知方式在 M3 开工时定，本 ADR 只锁「命令流形态 + 复用向量通路」边界。
 - 命令流是业界通用 NPU 模式，不是 Coral NPU 的特征，简历归因不得混淆。
 - 参考来源：ARM Ethos-U 的 command stream（Vela 编译器生成、NPU 硬件取指执行）、NVIDIA NVDLA 的 UMD/KMD job 提交与完成中断；均为 Apache-2.0 开源，思想级参考，不复制代码。
+
+## M3 开工确认（2026-12-05）
+
+2026-12-05 用户批量确认以下契约，M3 按此实现：
+
+- **描述符**：6 个连续 32bit 字，依次为 `in_base`、`w_base`、`out_base`、`K`、
+  `R`、`done`；地址为字节地址并按 4 字节字对齐，权重行主序。matvec 要求
+  `K >= 4` 且为 4 的倍数、`R >= 1`；`R=0` 另作空 job 控制路径。
+- **启动指令**：`VSTART` 为 custom-0 opcode `0001011`、`funct3=100`、I-type、
+  `rd=0`，以 `rs1 + imm` 计算描述符字节地址。
+- **执行组织**：`J_FETCH` 读取 6 个描述符字，`J_GEN` 按行、按 4 元素块生成
+  VLE / VMAC / VXOR 微操作，`J_FLAG` 等 queue 与 ROB 排空后写 `done=1`。
+  微操作排空串行，每 6 拍发射一条，复用 M2 的队列、scoreboard、ROB 与后端。
+- **归约**：`VRED` 是内部微操作，没有 ISA 编码；它在 work 寄存器上把四个
+  32bit lane 回绕相加并写一个输出字，复用 MAC 通路与 ROB，不新增独立数据通路。
+- **完成通知**：软件写 `done=0`，硬件完成后写 1，CPU 用 LW / BEQ 轮询。
+  job 期间标量 LW/SW 与程序向量发射在 ID 全量钉住，标量算术/分支仍可前进。
+- **scratch 契约**：`v1/v2/v3` 会被 job 覆盖，`v0/v4–v7` 不受影响。
+- **周期模型**：`M = R × (2 + 3K/4)`，`done` 写沿
+  `F = E0 + 7 + 6M`；完整实测与边界见 `docs/m3-cycle-observation.md`。

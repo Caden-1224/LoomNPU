@@ -647,3 +647,53 @@ M3 第四票完成：job FSM 补齐 K>4 的块循环，每行 `VXOR → (VLE W /
 - 经用户明确确认后执行 `git push origin main`，远端返回 `5c6b344..95f95fe main -> main`；`git ls-remote --heads origin main` 与本地 `HEAD`/`origin/main` 均为 `95f95feee385ffd959e07ffb1525f6eb86877c32`。
 - 流程纠正：后续实现直接提交 `main`，不再按票创建分支；推送仍需逐次明确确认。
 
+## 2026-12-06 · M3 05–06 完成（边界探针 + 周期文档 + M3 闭环）
+
+### 里程碑
+
+M3 最后两票合并完成：新增 4 个命令流边界探针（taken 冲刷、停顿时被冲刷、job 级标量重叠、job 后向量复用），RTL 零改动；随后落地公开周期观测文档、ADR/GLOSSARY/规划回写与公开 README 更新。公开仓库 commit `919e7d533bec76d0e85d18856c6361405001e811`，当前 `main` 比 `origin/main` ahead 1，未推送。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- 最终五档 clean 回归：m0 **15/15**、m1a **22/22**、m1b **26/26**、m2 **44/44**、m3 **56/56**；全部 0 fail / 0 skip，日志无 Verilator warning。最终仿真时间分别为 1752.02 / 3660.02 / 3320.03 / 7420.04 / 18380.06 ns。
+- 四个新探针实测 N：job_flush **8**、job_flush_stall **9**、job_decouple **136**、post_job_vec **58**。既有 52 项测试函数经 AST 对比逐字未变，新增且仅新增这 4 项。
+- job_decouple：job_active 波形沿 e2–e128，done 由测试在 e129 夹逼确认；x10..x17 写沿 e6..e13，x5=e133、x6=e136。轮询 LW 的 barrier 停顿在 VCD  posedge 采样为 e10–e128，测试采用组合拍口径 c11–c129 / c130 放行。
+- 四个 fixture 共 29 条指令字逐字段重算，**0 mismatch**。
+- 变异体：去掉 `id_mem_barrier` 的 `|| job_active` → test_job_decouple 在 e128 检查点报 `dmem[23]=0x00000000, want 0x00000096`，cocotb 汇总 `TESTS=1 PASS=0 FAIL=1 SKIP=0`（make 自身返回码仍为 0）。恢复后同项 PASS，RTL 恢复前后 md5 均为 `9715f44c4df44230ed68d347b91f9d3f`。
+- 波形：job_decouple 的 8 条标量写回全在 job 窗口内；job_flush 的 vstart_issue 全程 0、job_active 全程 0，x1 在 e8 写回。VCD 在 posedge 采样组合信号会比测试的 eN 口径早一拍，记录统一采用测试/架构沿编号。
+
+### 实现方法
+
+- `tb/test_m3.py` 追加 L 节 4 项测试，只通过 regs/vregs/dmem 与精确周期断言；两个冲刷探针在 N 后额外跑 100 拍检查哨兵、done 与 vregs。
+- `tb/hex/README.md` 补 4 个 fixture 的预置、逐行汇编、终值与关键沿；新建 `docs/m3-cycle-observation.md`，逐条记录 12 个命令流程序的预置、完整指令表、终值、实测 N 与 trace。
+- ADR-0002 追加 2026-12-05 开工确认节；GLOSSARY 更新 Descriptor / Command stream execution / M3，并新增 VSTART / VRED / Job / Done flag；LoomNPU.md 将三项悬置决策回写为已确认并保留简历占位符。
+- 公开 README 更新到 M3、56/56、163 项总测试与 `make CORE=m3`，补充 job FSM 复用 M2 队列/后端/ROB 的图示和文档链接。
+
+### 踩坑与修复
+
+- post_job_vec 初版把 VSE 最后 lane 写沿从 e53 误写成 e52；实际 e52 仅写前三 lane，e53 写齐。修正检查点到 e52 缺 lane3、e53 写齐，最终 x7 仍在 e58。
+- 首次 M3 全量回归中 post_job_vec 单独跑绿、全量跑红：前一个测试留下的 dmem[24]=1 污染了本 fixture 的初始输出区。根因是 `boot_keep` 不清 dmem；在 boot 前显式清零 dmem[24..27]，不修改共享 helper，clean 全量复跑 56/56。
+- 私有编码核对脚本最初把 LW/ADDI 的 opcode 混为 0x03，且 VSE 立即数拆分不完整；逐字段修正后四个 fixture 29 条指令全部 0 mismatch。
+- VCD 解析脚本一度把 `regs[10]` 错拆成 `regs`，导致写回边列表为空；保留数组完整名称后确认 e6..e13。另一次把 posedge 采样的 ex_taken 当测试沿编号，确认只是组合信号采样相位差，未改 RTL 或断言。
+- code-review Standards 初稿指出冲刷反例注释的 y/done 沿算错（e37/e39）；按实际节拍改为 VRED e34、y=e38、done=e40。Spec 初稿指出 12 个程序文档有分组 PC 与终值缺项；已展开全部逐行指令表并补全终值。GLOSSARY 的「CPU 只提交与等待完成」也改为明确独立标量算术/分支可前进，避免与粗 barrier 事实冲突。
+
+### md5（Windows 快照与 WSL 终态一致）
+
+- `rtl/core_m3.sv` `9715f44c4df44230ed68d347b91f9d3f`（零改动）
+- `tb/test_m3.py` `dcdc534d50de0a68f250ba5b5c9de748`
+- `tb/hex/README.md` `59049101a05d58425492357d968af968`
+- `tb/hex/job_flush.hex` `41588b91bf6c6a25446ad85d0d97f703`
+- `tb/hex/job_flush_stall.hex` `be6843b8ecedf909e9eb69bc8b32e86c`
+- `tb/hex/job_decouple.hex` `2c89c96aa75864c6423b57e6b54986e0`
+- `tb/hex/post_job_vec.hex` `09d774d42941fe0cd0b114c71620e0c4`
+- `GLOSSARY.md` `891e8b457e06b6909ce6de2d1390cf09`
+- `docs/m3-cycle-observation.md` `e99851cc5d3995eed334dc646dcc9d37`
+- `docs/adr/0002-command-stream-execution.md` `9db8c99eaef55216ea91ccfca70a2bc9`
+- 公开 `README.md` `6e3f792347e18b4e79f1e653b2cc8eba`（仅在 WSL 公开仓库）
+
+### 审计与提交
+
+- 公开仓库仅含 README / .gitignore / rtl / tb / docs；无 sim_build、VCD、results.xml、pyc、debug 脚本或私有 tracker 文件。公开文档扫描无票号、私有路径、AI 脚手架引用。
+- RTL 无 debug 端口、硬件周期计数器、`$display` / `$finish`；RTL/testbench/hex 为 755，Markdown 为 644。
+- 公开提交 `919e7d533bec76d0e85d18856c6361405001e811`；待推送区间 `95f95fe..919e7d5`，等用户明确确认后推送。
+

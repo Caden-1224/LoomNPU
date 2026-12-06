@@ -4,7 +4,8 @@ M3 复用 M2 的标量前端与解耦向量后端，本文件前 44 项测试与
 逐字相同：架构期望与精确周期数一字不改，是「挂 job FSM 没有扰动既有
 通路」的强断言。H 节验证空 job 的提交/取数/上报；I 节验证定长单行 matvec、
 VRED 内部归约，以及程序用 SW 写描述符的驱动提交形态；J 节验证 R=4/R=3
-的行循环泛化（K=4）；K 节验证 K=8 块循环与背靠背双 job。
+的行循环泛化（K=4）；K 节验证 K=8 块循环与背靠背双 job；L 节验证冲刷优先、
+job 级标量重叠与 job 后向量通路复用。
 
 唯一测试缝与 M0/M1/M2 相同：core_top 顶层接口 clk / rst 加上顶层数组
 （regs / imem / dmem / pc / vregs）。测试只断言架构状态——程序执行后的
@@ -25,7 +26,7 @@ ponytail: 整文件复制 test_m2.py 是刻意近路：44 项必须与 M2 逐字
 「前端与向量后端时序未被命令流逻辑扰动」的强断言；天花板是 fixture 或期望
 修正要两处同步，升级路径是抽共享测试模块。文中沿用 M1b 原文的「02 票」均指
 M1 阶段的 02 票（M1a 流水线）；M2 的向量测试集中在 D/E/F/G 节，M3 的
-命令流测试在 H/I 节。
+命令流测试在 H–L 节。
 """
 
 import cocotb
@@ -2126,6 +2127,303 @@ async def test_matvec_two_jobs(dut):
     check_regs(dut, expected_regs)
 
     await run_cycles(dut, 10)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+
+# ---------------------------------------------------------------------------
+# L. M3 05：冲刷优先 / job 级解耦 / job 后向量复用
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_job_flush(dut):
+    """taken 分支冲刷槽里的 VSTART 不得启动 job（job_flush.hex）。
+
+    预置 dmem[0..3]={1,1,1,1}、[4..7]={1,1,1,1}，dmem[8]=0x11111111 哨兵；
+    描述符字 16..21={0,16,32,4,1,0}：
+      PC=0  00000463  BEQ x0, x0, 8      （taken → PC8）
+      PC=4  0400400B  VSTART 64(x0)      （错误路径，冲刷槽）
+      PC=8  00100093  ADDI x1, x0, 1
+      PC=12 0000006F  JAL x0, 0
+
+    逐拍推导：BEQ IF c1 / ID c2 / EX c3；e3 taken 冲刷时 VSTART 正在 IF/ID。
+    正确路径 ADDI IF c4 / ID c5 / EX c6 / MEM c7 / WB e8，所以 N=8。
+    若 vstart_issue 漏掉 ex_taken 门，job 会在 e3 错误启动：首条微操作 e10、
+    VRED e34、e38 写 y=4 覆盖哨兵，按 F=E0+7+6M（M=5）在 e40 置 done=1。
+    值断言与 N 后 100 拍复查双重卡死；vregs 也必须全 0。
+    """
+    for i in range(4):
+        dut.dmem[i].value = 1
+        dut.dmem[4 + i].value = 1
+    dut.dmem[8].value = 0x11111111
+    descriptor = [0, 16, 32, 4, 1, 0]
+    for i, value in enumerate(descriptor):
+        dut.dmem[16 + i].value = value
+    await boot_keep(dut, "job_flush.hex")
+
+    expected_regs = {1: 1, **{i: 0 for i in range(32) if i != 1}}
+    expected_vregs = {v: 0 for v in range(8)}
+    expected_dmem = {
+        **{i: 1 for i in range(8)},
+        8: 0x11111111,
+        **{16 + i: value for i, value in enumerate(descriptor)},
+    }
+
+    await run_cycles(dut, 7)
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+    await run_cycles(dut, 1)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+    await run_cycles(dut, 100)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+
+@cocotb.test()
+async def test_job_flush_stall(dut):
+    """VSTART 在 ID 停顿时被更老分支冲刷（job_flush_stall.hex）：flush 优先。
+
+    预置 dmem[0..3]={5,6,7,8}、[4..7]={1,1,1,1}，dmem[8]=0x11111111 哨兵；
+    描述符字 16..21={0,16,32,4,1,0}：
+      PC=0  0000008B  VLE32 v1, 0(x0)    （正确路径）
+      PC=4  00000463  BEQ x0, x0, 8      （taken → PC12）
+      PC=8  0400400B  VSTART 64(x0)      （错误路径，停顿时被冲刷）
+      PC=12 00100093  ADDI x1, x0, 1
+      PC=16 0000006F  JAL x0, 0
+
+    逐拍推导：VLE e2 发射，lane c3..c6，e7 退休写 v1。BEQ EX c4 taken，
+    e4 冲刷时 VSTART 正在 ID；虽然 c4 的 q_count+rob_count!=0 使启动停顿成立，
+    ex_taken 仍优先杀死它。ADDI IF c5，WB e9，所以 N=9。若 stall 优先于 flush，
+    VSTART 会继续等到向量排空再错误启动，哨兵/done/vregs 被污染。
+    N 后再跑 100 拍复查，防止迟到启动。
+    """
+    for i, value in enumerate([5, 6, 7, 8]):
+        dut.dmem[i].value = value
+    for i in range(4):
+        dut.dmem[4 + i].value = 1
+    dut.dmem[8].value = 0x11111111
+    descriptor = [0, 16, 32, 4, 1, 0]
+    for i, value in enumerate(descriptor):
+        dut.dmem[16 + i].value = value
+    await boot_keep(dut, "job_flush_stall.hex")
+
+    expected_regs = {1: 1, **{i: 0 for i in range(32) if i != 1}}
+    expected_vregs = {
+        0: 0, 1: 0x00000008000000070000000600000005,
+        2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
+    }
+    expected_dmem = {
+        **{i: value for i, value in enumerate([5, 6, 7, 8])},
+        **{4 + i: 1 for i in range(4)},
+        8: 0x11111111,
+        **{16 + i: value for i, value in enumerate(descriptor)},
+    }
+
+    await run_cycles(dut, 8)
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+    await run_cycles(dut, 1)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+    await run_cycles(dut, 100)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+
+@cocotb.test()
+async def test_job_decouple(dut):
+    """4×4 job 窗口完全吸收 8 条独立标量 ADDI（job_decouple.hex）。
+
+    预置 x=dmem[0..3]={1,2,3,4}，W=dmem[4..19] 行主序
+    {1..4}/{5..8}/{9..12}/{13..16}，y=dmem[20..23]=0，描述符字 28..33=
+    {0,16,80,4,4,0}。程序在 VSTART 后连续发射 8 条独立 ADDI，再轮询 done、
+    读 y0：
+      PC=0  0700400B  VSTART 112(x0)
+      PC=4..36  00A00513 / 00B00593 / 00C00613 / 00D00693 /
+                00E00713 / 00F00793 / 01000813 / 01100893
+                ADDI x10..x17, x0, 10..17
+      PC=36 08402283  LW x5, 132(x0)     （done）
+      PC=40 FE028EE3  BEQ x5, x0, -4
+      PC=44 05002303  LW x6, 80(x0)      （y0）
+      PC=48 0000006F  JAL x0, 0
+
+    golden：逐行点积 y={30,70,110,150}；x10..x17=10..17；v3={13,28,45,64}。
+    逐拍推导：E0=e2，M=20，F=e129；8 条 ADDI 无停顿，写沿 e6..e13，全部
+    落在 job 窗口内。e13 时标量已全部写回而 done 仍为 0，是架构状态层面的
+    重叠证据。LW x5 从 c11 起被钉，c130 放行、e133 写回；BEQ load-use 停
+    1 拍后 not taken；LW x6 e136 写回。N=136：e135 时 x6=0，e136 时 x6=30。
+
+    省拍账：同尾巴程序去掉 8 条 ADDI 后，LW x5 仍在 c130 放行、x6 仍在
+    e136 写回，N_base=136。8 拍标量工作被 job 窗口完全吸收，串行化上界
+    136+8=144，省 8 拍。这是重叠省拍账，不是性能对比声明。
+    若 job_active 误进 id_stall 总门，ADDI 会停到 job 后，N 变为 144。
+    """
+    x_values = [1, 2, 3, 4]
+    w_rows = [
+        [1, 2, 3, 4],
+        [5, 6, 7, 8],
+        [9, 10, 11, 12],
+        [13, 14, 15, 16],
+    ]
+    for i, value in enumerate(x_values):
+        dut.dmem[i].value = value
+    for r, row in enumerate(w_rows):
+        for c, value in enumerate(row):
+            dut.dmem[4 + 4 * r + c].value = value
+    for i in range(20, 24):
+        dut.dmem[i].value = 0
+    descriptor = [0, 16, 80, 4, 4, 0]
+    for i, value in enumerate(descriptor):
+        dut.dmem[28 + i].value = value
+    await boot_keep(dut, "job_decouple.hex")
+
+    expected_y = [sum(w * x for w, x in zip(row, x_values)) for row in w_rows]
+    assert expected_y == [30, 70, 110, 150]
+    last_partial = [w * x for w, x in zip(w_rows[-1], x_values)]
+    packed_partial = sum(value << (32 * i) for i, value in enumerate(last_partial))
+    scalar_regs = {10 + i: 10 + i for i in range(8)}
+    expected_regs = {5: 1, 6: expected_y[0], **scalar_regs,
+                     **{i: 0 for i in range(32) if i not in (5, 6, *scalar_regs)}}
+    expected_vregs = {
+        0: 0, 1: 0x000000100000000F0000000E0000000D,
+        2: 0x00000004000000030000000200000001,
+        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+    }
+    expected_dmem = {
+        **{i: value for i, value in enumerate(x_values)},
+        **{4 + 4 * r + c: value for r, row in enumerate(w_rows)
+           for c, value in enumerate(row)},
+        **{20 + r: value for r, value in enumerate(expected_y)},
+        **{28 + i: value for i, value in enumerate(descriptor)},
+        33: 1,
+    }
+
+    await run_cycles(dut, 13)
+    check_regs(dut, {**scalar_regs,
+                     **{i: 0 for i in range(32) if i not in scalar_regs}})
+    check_dmem(dut, {**expected_dmem, 33: 0, 20: 0, 21: 0, 22: 0, 23: 0})
+
+    await run_cycles(dut, 115)
+    check_dmem(dut, {**expected_dmem, 33: 0})
+
+    await run_cycles(dut, 1)
+    check_dmem(dut, expected_dmem)
+
+    await run_cycles(dut, 4)
+    check_regs(dut, {5: 1, **scalar_regs,
+                     **{i: 0 for i in range(32) if i not in (5, *scalar_regs)}})
+    assert read_reg(dut, 6) == 0, "第 133 拍 x6 不应已写回"
+    check_vregs(dut, expected_vregs)
+
+    await run_cycles(dut, 1)
+    assert read_reg(dut, 6) == 0, "第 134 拍 x6 不应已写回"
+
+    await run_cycles(dut, 1)
+    assert read_reg(dut, 6) == 0, "第 135 拍 x6 不应已写回"
+
+    await run_cycles(dut, 1)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+
+@cocotb.test()
+async def test_post_job_vec(dut):
+    """job 结束后程序向量指令仍走完整 RAW / barrier 通路（post_job_vec.hex）。
+
+    预置 x=dmem[0..3]={1,2,3,4}、W=dmem[4..7]={5,6,7,8}、y=dmem[8]=0，
+    描述符字 16..21={0,16,32,4,1,0}：
+      PC=0  0400400B  VSTART 64(x0)
+      PC=4  05402283  LW x5, 84(x0)      （done）
+      PC=8  FE028EE3  BEQ x5, x0, -4
+      PC=12 0000028B  VLE32 v5, 0(x0)
+      PC=16 0650100B  VSE32 v5, 96(x0)
+      PC=20 06002383  LW x7, 96(x0)
+      PC=24 0000006F  JAL x0, 0
+
+    golden：y=70、done=1；v5={1,2,3,4}，job scratch 终值 v1={5,6,7,8}、
+    v2={1,2,3,4}、v3={5,12,21,32}；dmem[24..27]={1,2,3,4}，x5=x7=1。
+    逐拍推导：job M=5，done 写沿 F=e39。LW x5 c40 放行、e43 写回；
+    BEQ load-use 停 1 拍后 not taken；VLE v5 在 e43 发射，e48 退休。
+    VSE 从 c44 起因 v5 的 RAW 停 5 拍，c49 放行、e49 发射，lane 写
+    e50..e53、e54 退休。LW x7 从 c45 起因 pending_vec_mem 停，c55 放行、
+    e58 写回。N=58：e52 时最后一个 lane 尚未写，e53 写齐但 x7 仍为 0，
+    e57 时 x7 仍为 0，e58 时 x7=1。job 若弄脏 scoreboard / pending /
+    barrier，这些停顿形状或最终值必红。
+    """
+    for i, value in enumerate([1, 2, 3, 4]):
+        dut.dmem[i].value = value
+    for i, value in enumerate([5, 6, 7, 8]):
+        dut.dmem[4 + i].value = value
+    dut.dmem[8].value = 0
+    for i in range(24, 28):
+        dut.dmem[i].value = 0
+    descriptor = [0, 16, 32, 4, 1, 0]
+    for i, value in enumerate(descriptor):
+        dut.dmem[16 + i].value = value
+    await boot_keep(dut, "post_job_vec.hex")
+
+    expected_y = sum(w * x for w, x in zip([5, 6, 7, 8], [1, 2, 3, 4]))
+    assert expected_y == 70
+    packed_partial = sum(value << (32 * i)
+                         for i, value in enumerate([5, 12, 21, 32]))
+    expected_vregs = {
+        0: 0,
+        1: 0x00000008000000070000000600000005,
+        2: 0x00000004000000030000000200000001,
+        3: packed_partial,
+        4: 0,
+        5: 0x00000004000000030000000200000001,
+        6: 0, 7: 0,
+    }
+    expected_dmem = {
+        **{i: value for i, value in enumerate([1, 2, 3, 4])},
+        **{4 + i: value for i, value in enumerate([5, 6, 7, 8])},
+        8: expected_y,
+        **{16 + i: value for i, value in enumerate(descriptor)},
+        **{24 + i: value for i, value in enumerate([1, 2, 3, 4])},
+        21: 1,
+    }
+    expected_regs = {
+        5: 1, 7: 1,
+        **{i: 0 for i in range(32) if i not in (5, 7)},
+    }
+
+    await run_cycles(dut, 38)
+    check_vregs(dut, {**expected_vregs, 5: 0})
+    check_dmem(dut, {**expected_dmem, 21: 0, 24: 0, 25: 0, 26: 0, 27: 0})
+
+    await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 24: 0, 25: 0, 26: 0, 27: 0})
+    check_regs(dut, {i: 0 for i in range(32)})
+
+    await run_cycles(dut, 4)
+    check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
+
+    await run_cycles(dut, 9)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, {**expected_dmem, 27: 0})
+    assert read_reg(dut, 7) == 0, "第 52 拍 x7 不应已写回"
+
+    await run_cycles(dut, 1)
+    check_dmem(dut, expected_dmem)
+
+    await run_cycles(dut, 4)
+    check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
+    assert read_reg(dut, 7) == 0, "第 57 拍 x7 不应已写回"
+    check_vregs(dut, expected_vregs)
+
+    await run_cycles(dut, 1)
     check_regs(dut, expected_regs)
     check_vregs(dut, expected_vregs)
     check_dmem(dut, expected_dmem)

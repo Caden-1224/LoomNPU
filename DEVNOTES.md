@@ -598,3 +598,46 @@ M3 第三票完成：job FSM 从定长单行序列泛化为逐行循环，对 r=
 - `tb/hex/matvec_4x4.hex` `027812313a9af4ea99c154c57e92cfea`
 - `tb/hex/matvec_3x4.hex` `893f61de94201dd6f3f6d99ab7935fe5`
 
+## 2026-12-06 · M3 04 完成（块循环 + 背靠背多 job）
+
+### 里程碑
+
+M3 第四票完成：job FSM 补齐 K>4 的块循环，每行 `VXOR → (VLE W / VLE x / VMAC)×(K/4) → VRED`，acc 跨块保持、输入指针每行复位；随后验证背靠背双 job，第二个 VSTART 停到第一个 job 完成后重新取自己的描述符。双 job 零新增控制 RTL。`make CORE=m3` 52/52 全绿，四档基线不动。公开仓库 commit `95f95feee385ffd959e07ffb1525f6eb86877c32`；Windows 私有仓库 commit 见本票 Comments（避免在提交内容中写入自身哈希）。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- `make CORE=m3` clean build：**52/52 PASS，0 fail / 0 skip**（03 票 50 项 + 本票 2 项），无 Verilator warning。
+- 冻结基线：m0 **15/15**、m1a **22/22**、m1b **26/26**、m2 **44/44**，全部 0 fail / 0 skip。
+- 实测 N 与票面一致：matvec_2x8 **113**（E0=e2、M=16、y0 写 e55、y1 写 e103、done e105、x5 e109、x6/x7 e112/e113）；matvec_two_jobs **85**（job A done e39、VSTART2 e40、job B done e77、x5 e81、x6/x7 e84/e85）。
+- 两个 fixture 共 13 条指令字逐字段重算，**0 mismatch**。
+- 50 项既有测试函数经 AST 对比未改变；新增且仅新增 `test_matvec_2x8` / `test_matvec_two_jobs`。
+- 变异体红/绿：块间回到 VXOR（acc 每块清零）→ 2×8 最后 v2 错为 `{1,2,3,4}`，值断言红；行首输入指针错误 `+=4` → 2×8 最后 v2 错，值断言红；去掉 VSTART 的 `!id_stall` → 双 job 在 e38 检查点 v1=0（job A 被覆盖），断言红。三次均恢复 RTL，恢复前后 md5 一致。
+
+### 实现方法
+
+- `rtl/core_m3.sv`：新增 8bit `chunk_cnt`、`w_chunk_ptr`、`x_chunk_ptr`、`chunks_minus1`。J_FETCH 末沿锁存 `chunks_minus1 <= desc_k[9:2] - 1`，并初始化第一行/第一块指针；每次行推进重新初始化块状态。
+- step1/step2 分别取块指针；step3（VMAC）发射沿若 `chunk_cnt == chunks_minus1` 转 step4（VRED），否则 `chunk_cnt++`、两个块指针 `+=4`、回 step1。step0 只在行首出现，acc 跨块保持。
+- step4 行推进仍按 03 票 `row_cnt == desc_r[7:0]-1` 判断最后一行；`w_row_ptr += K`，块指针回到新行权重基址，输入块指针回到 `desc_in_w`。所有地址递推不用乘法器，沿用 8bit/256 字存储的 `ponytail:` 边界。
+- 双 job 复用 01 票 `job_active` 停顿与每次 VSTART 的 `desc_word` 重锁存；J_FETCH 末沿重新初始化所有生成器状态，因此第二个 job 不继承第一个 job 的指针。
+- `tb/test_m3.py` 新增 K=8 与双 job 两个 fixture：Python golden 逐行计算；2×8 检查最后一块 v1（权重）/v2（输入）与跨块部分积 v3；双 job 分别检查两次 scratch 终值与两个 done。`tb/hex/README.md` 补块循环、双 job 语义与逐行汇编。
+
+### 踩坑与修复
+
+- 新测试初版对双 job 的中间检查点仍期待 job A 的 vregs，但 job B 已在运行；改为按实际架构状态检查 job B 终值，未放宽周期断言。
+- Spec 审查指出 dmem 应在 boot 前预置。最初直接把预置移到 `boot` 前却误用了 `boot_fresh` 别名，启动时清空 dmem，两个新测试出现空 job 提前完成；改为先预置、再调用不清 dmem 的 `common.boot`（别名 `boot_keep`），保持契约且不复用共享 helper。
+- 私有变异脚本首次使用过宽的 `gen_step <= 3'd1` / `x_chunk_ptr <= desc_in_w` 锚点，分别命中 0/多处；改为带上下文的唯一锚点后重跑。Windows 外层 shell 还会展开 `$first/$second`，改为把脚本状态写文件、显式打印退出码，避免把脚本错误当测试结果。
+- VCD 解析脚本扩展块信号后按上升沿解析。`fsm_push` 组合条件比架构可见入队沿早一拍（如 e8 对 e9），波形记录沿用票面的架构可见口径。
+
+### code-review 双轴
+
+- Standards：初稿 1 项 hard violation（把 v1/v2 都称为“最后一块输入”）已改为“v1 是最后一块权重，v2 是最后一块输入”。两处 Duplicated Code 为 judgement call：RTL 行首初始化只有三处赋值，抽 helper 反而增加复杂度；测试显式 vregs 期望表沿用既有可读风格，均保留。
+- Spec：初稿 1 项低优先级流程偏差（dmem 预置应在 boot 前）已修复：两个新 fixture 先写 dmem，再调用不清 dmem 的 `common.boot`（别名 `boot_keep`）；focused 2/2、全量 M3 52/52 复跑通过。无功能错误或 scope creep。
+
+### md5（Windows 快照与 WSL 终态一致）
+
+- `rtl/core_m3.sv` `9715f44c4df44230ed68d347b91f9d3f`
+- `tb/test_m3.py` `4879cfeb0eced6e5fa062604d692aa2d`
+- `tb/hex/README.md` `5cb07ba4773026ae865a740cb7bed3d7`
+- `tb/hex/matvec_2x8.hex` `8635c1d13cee94ad5c7e62a1858d044c`
+- `tb/hex/matvec_two_jobs.hex` `80e499c451592c2e1aa40a354869d1a2`
+

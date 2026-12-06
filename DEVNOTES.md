@@ -641,3 +641,9 @@ M3 第四票完成：job FSM 补齐 K>4 的块循环，每行 `VXOR → (VLE W /
 - `tb/hex/matvec_2x8.hex` `8635c1d13cee94ad5c7e62a1858d044c`
 - `tb/hex/matvec_two_jobs.hex` `80e499c451592c2e1aa40a354869d1a2`
 
+### 分支整理与推送（2026-12-06）
+
+- 两个仓库的 M3 01–04 均为线性历史，已用 `git merge --ff-only` 汇聚到 `main`，删除 `m3-01-vstart-empty-job`、`m3-02-vred-single-row`、`m3-03-row-loop`、`m3-04-chunk-loop-multi-job` 四个功能分支；未重写历史。
+- 经用户明确确认后执行 `git push origin main`，远端返回 `5c6b344..95f95fe main -> main`；`git ls-remote --heads origin main` 与本地 `HEAD`/`origin/main` 均为 `95f95feee385ffd959e07ffb1525f6eb86877c32`。
+- 流程纠正：后续实现直接提交 `main`，不再按票创建分支；推送仍需逐次明确确认。
+

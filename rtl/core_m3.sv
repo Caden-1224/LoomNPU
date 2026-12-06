@@ -3,9 +3,9 @@
 //
 // 原理：M3 在 M2 核之上增加「提交后硬件自主执行」的控制形态。软件用
 // VSTART 提交 dmem 中 6 字描述符，job FSM 自己取描述符、等向量侧排空，
-// 最后把 done 标志写回 1。job FSM 在描述符取数后生成定长单行 matvec 微操作，
-// 全部复用 M2 的队列 / 后端 / ROB / 记分板。R=0 保留空 job；R>=1 时本票只
-// 执行一行 K=4，行/块循环尚未实现。数据流如下：
+// 最后把 done 标志写回 1。job FSM 在描述符取数后按行生成 matvec 微操作，
+// 全部复用 M2 的队列 / 后端 / ROB / 记分板。R=0 保留空 job；R>=1 时按行
+// 执行 K=4 的 matvec，块循环尚未实现。数据流如下：
 //
 //   imem → IF → ID ─┬─→ EX → MEM → WB → regs     标量五级（M1b 规则固化）
 //                   │ 发射 vec_issue
@@ -16,8 +16,8 @@
 //                   ▼
 //              ROB（深度 4，按序退休）→ vregs
 //
-//   VSTART → job FSM（J_FETCH → J_GEN → J_FLAG）→ dmem[done]=1
-//               │ 生成 VXOR / VLE / VLE / VMAC / VRED
+//   VSTART → job FSM（J_FETCH → J_GEN[逐行] → J_FLAG）→ dmem[done]=1
+//               │ 每行生成 VXOR / VLE / VLE / VMAC / VRED，行指针 += K
 //               └─ 复用 M2 的队列、后端、ROB 与 dmem 写口，不另建数据通路
 //
 //   记分板（8bit，每 vreg 一位）：发射置位、退休清位；命中的向量指令在 ID 停。
@@ -254,6 +254,12 @@ module core_top (
     // 描述符寄存器判断状态；升级路径：若需要确定性上电快照，再补显式复位。
     logic [2:0]  fcnt;
     logic [2:0]  gen_step;  // 0..4：VXOR / VLE W / VLE x / VMAC / VRED
+    // 行主序下 W[r][0] 的地址可递推为 w_base + r*K；只做 +=K，不建乘法器。
+    // R 不必是 lane 数的倍数：lane 只并行行内归约，y 的输出始终逐字写。
+    // row_cnt 同时作为 y[r] 的行偏移。8bit 自然回绕，受 256 字 dmem 约束。
+    // ponytail: 计数器与指针都截到 8bit；天花板是 R/K 规模受存储容量约束。
+    // 升级路径：加宽指针并参数化 dmem（档位三），本票测试不跨 256 字边界。
+    logic [7:0]  row_cnt, w_row_ptr;
     logic [7:0]  desc_in_w, desc_w_w, desc_out_w;
     logic [31:0] desc_k, desc_r, desc_done;
     logic [7:0]  desc_fetch_word;
@@ -889,7 +895,8 @@ module core_top (
     end
 
     // v1/v2/v3 是 job scratch：每次 job 覆盖它们，程序不得依赖其跨 job 保值；
-    // v0/v4–v7 不受影响。当前定长序列固定 R=1/K=4，地址直接取描述符寄存器。
+    // v0/v4–v7 不受影响。每行都从 VXOR 开始，acc 不跨行残留；K=4 时块内
+    // 偏移恒 0，VLE 权重直接取当前行的 w_row_ptr，VRED 写 y[row_cnt]。
     // VRED 的 vd/vs2 无用途；队列仍要求字段完整，填 0 防止幽灵编号。
     always_comb begin
         fsm_q_push.op        = OP_VXOR;
@@ -904,7 +911,7 @@ module core_top (
                 fsm_q_push.vd        = 3'd1;
                 fsm_q_push.vs1       = 3'd0;
                 fsm_q_push.vs2       = 3'd0;
-                fsm_q_push.addr_word = desc_w_w;
+                fsm_q_push.addr_word = w_row_ptr;
             end
             3'd2: begin  // VLE v2, x
                 fsm_q_push.op        = OP_VLE;
@@ -918,12 +925,12 @@ module core_top (
                 fsm_q_push.vs1       = 3'd1;
                 fsm_q_push.vs2       = 3'd2;
             end
-            3'd4: begin  // VRED v3 → y[0]
+            3'd4: begin  // VRED v3 → y[row_cnt]
                 fsm_q_push.op        = OP_VRED;
                 fsm_q_push.vd        = 3'd0;
                 fsm_q_push.vs1       = 3'd3;
                 fsm_q_push.vs2       = 3'd0;
-                fsm_q_push.addr_word = desc_out_w;
+                fsm_q_push.addr_word = desc_out_w + row_cnt;
             end
             default: ;  // 正常路径只走 0..4；默认值仅防 latch，不改变发射状态
         endcase
@@ -1060,6 +1067,8 @@ module core_top (
             desc_word        <= 8'd0;
             fcnt             <= 3'd0;
             gen_step         <= 3'd0;
+            row_cnt          <= 8'd0;
+            w_row_ptr        <= 8'd0;
         end else begin
             // WB：写寄存器堆。rd==0 的写入被丢弃（x0 硬连线零），这是流水线
             // 化之后仍然成立的写守卫。
@@ -1208,16 +1217,28 @@ module core_top (
                         endcase
                         fcnt <= fcnt + 3'd1;
                         if (fcnt == 3'd5) begin
-                            // R=0 保留 01 票空 job 的完成沿；R>=1 进入本票
-                            // 定长单行序列。行循环在下一票实现。
+                            // R=0 保留 01 票空 job 的完成沿；R>=1 进入
+                            // 行循环。每次 FETCH 都从描述符重新初始化行状态，
+                            // 不依赖复位值，后续多 job 才能正确重启。
                             jstate <= (desc_r != 32'd0) ? J_GEN : J_FLAG;
                             gen_step <= 3'd0;
+                            row_cnt  <= 8'd0;
+                            w_row_ptr <= desc_w_w;
                         end
                     end
                     J_GEN: begin
                         if (fsm_push) begin
                             if (gen_step == 3'd4) begin
-                                jstate <= J_FLAG;
+                                // 比较 R−1 而不是 row_cnt+1==R：最后一行
+                                // 不会多做一次 8bit 加法，也不会把回绕误当进位。
+                                // R 的有效范围与 256 字存储一致，截低 8bit。
+                                if (row_cnt == (desc_r[7:0] - 8'd1)) begin
+                                    jstate <= J_FLAG;
+                                end else begin
+                                    row_cnt   <= row_cnt + 8'd1;
+                                    w_row_ptr <= w_row_ptr + desc_k[7:0];
+                                    gen_step  <= 3'd0;
+                                end
                             end else begin
                                 gen_step <= gen_step + 3'd1;
                             end

@@ -557,3 +557,44 @@ M3 第二票完成：job FSM 在描述符取数后生成固定五条 micro-op（
 - `tb/hex/matvec_1x4.hex` `e5e5d69b9f4ed094180521313a212d2e`
 - `tb/hex/matvec_sw_desc.hex` `8cc1490e3997cc0d0bfe28c0e10ac934`
 
+## 2026-12-06 · M3 03 完成（行循环泛化）
+
+### 里程碑
+
+M3 第三票完成：job FSM 从定长单行序列泛化为逐行循环，对 r=0..R−1 分别执行 VXOR → VLE 权重 → VLE 输入 → VMAC → VRED，写 y[r]。权重行指针按 `+= K` 增量推进，输出地址为 `out_base + r`；R=3 正确停止且不写第四行。`make CORE=m3` 50/50 全绿，四档基线不动。公开仓库 commit `35887329074e2b21e44c19f01e38fb4356337625`；Windows 私有仓库 commit 见本票 Comments（避免在提交内容中写入自身哈希）。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- `make CORE=m3` clean build：**50/50 PASS，0 fail / 0 skip**（02 票 48 项 + 本票 2 项），无 Verilator warning。
+- 冻结基线：m0 **15/15**、m1a **22/22**、m1b **26/26**、m2 **44/44**，全部 0 fail / 0 skip。
+- 实测 N 与票面一致：matvec_4x4 **139**（E0=e2，取数 e3..e8，20 条 micro-op 的架构可见发射沿 e9+6k，y 写 e37/e67/e97/e127，done e129，x5 e133，x6..x9 e136..e139）；matvec_3x4 **108**（15 条 micro-op，最后 VRED e93，y2 写 e97，done e99，x5 e103，x6..x8 e106..e108）。
+- 两个 fixture 共 15 条指令字逐字段重算，**0 mismatch**。
+- 48 项既有测试函数经 AST 对比未改变；新增且仅新增 `test_matvec_4x4` / `test_matvec_3x4`。
+- 变异体红/绿：`w_row_ptr += 1` → 4×4 最后一行 v1 错为 `{4,5,6,7}`（期望 `{13,14,15,16}`），值断言红；行终止写死 `row_cnt==3` → 3×4 在期望 done 检查点仍为 0，周期/完成断言红。两次均恢复 RTL，恢复前后 md5 一致。
+
+### 实现方法
+
+- `rtl/core_m3.sv`：新增 8bit `row_cnt` 与 `w_row_ptr`；J_FETCH 末沿每次从描述符重新初始化 `row_cnt=0`、`w_row_ptr=desc_w_w`，不依赖复位值。step1 取当前行权重首字，step4 写 `desc_out_w + row_cnt`。
+- step4（VRED）发射沿比较 `row_cnt == desc_r[7:0] - 1`：最后一行直接进 J_FLAG，否则 `row_cnt++`、`w_row_ptr += desc_k[7:0]`、`gen_step=0`。用 R−1 避免 `row_cnt+1` 的 8bit 进位歧义；行主序地址递推不用乘法器。
+- 每行第一步 VXOR 重新清零 v3，因此 acc 不跨行残留；lane 只并行行内四个元素，输出逐字写，所以 R 不必是 4 的倍数。8bit 指针/计数器的存储边界与升级路径已用 `ponytail:` 标注。
+- `tb/test_m3.py` 新增 R=4/R=3 两个 fixture：Python golden 逐行计算，R=1 旧测试保持不变；4×4 检查最后一行部分积与四个输出，3×4 检查 `dmem[19]=0xDEADBEEF` 哨兵与 N=108 两边夹逼。`tb/hex/README.md` 补公开行循环语义与逐行汇编。
+
+### 踩坑与修复
+
+- 新测试初版把 `expected_dmem` 的终态 done=1 又覆盖成 0，导致 e126/e96 检查点误红；改为保留终态字典，仅在中间检查点显式覆盖 done=0/y_last=0，未放宽周期断言。
+- 私有指令字核对脚本首次把 LW 的 funct3=2 漏写进 I-type 字段，计算出 `08402823` 等错值；修正字段位置后，15 条指令与票面全部一致。该脚本不进入公开仓库。
+- VCD 解析脚本扩展 row_cnt/w_row_ptr 时曾产生未闭合字典与 `row` 未定义；修复后按上升沿解析。`fsm_push` 组合条件在 e8/e14/... 已为 1，但队列条目到下一拍 e9/e15/... 才可见；本文“发射沿”沿用票面的架构可见口径。
+
+### code-review 双轴
+
+- Standards：无硬性违规；1 项低优先级 judgement call 是两个新 fixture 的 setup/check 重复。当前写法让每份逐拍推导独立可读，本票不抽 helper，待后续行/块 fixture 继续增加时再评估。
+- Spec：0 项 finding；行状态初始化、`+= K` 推进、R−1 最后一行判断、R=3 哨兵、周期 139/108、R=0/R=1 兼容均符合票面，无 scope creep。
+
+### md5（Windows 快照与 WSL 终态一致）
+
+- `rtl/core_m3.sv` `478c41d15c381b6583a6df7ed98c218d`
+- `tb/test_m3.py` `432e9465c3610bf0e664805ac647227e`
+- `tb/hex/README.md` `b4ae11d0d530b690a20f3fc9ddf6ea73`
+- `tb/hex/matvec_4x4.hex` `027812313a9af4ea99c154c57e92cfea`
+- `tb/hex/matvec_3x4.hex` `893f61de94201dd6f3f6d99ab7935fe5`
+

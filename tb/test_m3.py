@@ -3,7 +3,8 @@
 M3 复用 M2 的标量前端与解耦向量后端，本文件前 44 项测试与 test_m2.py
 逐字相同：架构期望与精确周期数一字不改，是「挂 job FSM 没有扰动既有
 通路」的强断言。H 节验证空 job 的提交/取数/上报；I 节验证定长单行 matvec、
-VRED 内部归约，以及程序用 SW 写描述符的驱动提交形态。
+VRED 内部归约，以及程序用 SW 写描述符的驱动提交形态；J 节验证 R=4/R=3
+的行循环泛化（K=4）。
 
 唯一测试缝与 M0/M1/M2 相同：core_top 顶层接口 clk / rst 加上顶层数组
 （regs / imem / dmem / pc / vregs）。测试只断言架构状态——程序执行后的
@@ -1698,6 +1699,210 @@ async def test_matvec_sw_desc(dut):
 
     await run_cycles(dut, 1)
     expected_regs[6] = expected_y
+    check_regs(dut, expected_regs)
+
+    await run_cycles(dut, 10)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+
+# ---------------------------------------------------------------------------
+# J. M3 03：行循环泛化（R=4 / R=3，K=4）
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_matvec_4x4(dut):
+    """硬件自主完成 4×4 matvec（matvec_4x4.hex）：逐行重置 acc 并写 y[r]。
+
+    预置 dmem[0..3]=x={1,2,3,4}，[4..19]=W 行主序：
+    row0={1,2,3,4}、row1={5,6,7,8}、row2={9,10,11,12}、row3={13,14,15,16}；
+    y=dmem[20..23]=0，描述符字 28..33={0,16,80,4,4,0}：
+      PC=0  0700400B  VSTART 112(x0)
+      PC=4  08402283  LW x5, 132(x0)     （done）
+      PC=8  FE028EE3  BEQ x5, x0, -4
+      PC=12 05002303  LW x6, 80(x0)      （y0）
+      PC=16 05402383  LW x7, 84(x0)      （y1）
+      PC=20 05802403  LW x8, 88(x0)      （y2）
+      PC=24 05C02483  LW x9, 92(x0)      （y3）
+      PC=28 0000006F  JAL x0, 0
+
+    golden：逐行 sum(W[r][c]*x[c]) = {30,70,110,150}，与手算
+    1+4+9+16 / 5+12+21+32 / 9+20+33+48 / 13+28+45+64 交叉核对。
+    vregs[3] 必须是最后一行逐 lane 部分积 {13,28,45,64}，不是四行归约和。
+
+    逐拍推导：E0=e2，取数 e3..e8；M=R×5=20，micro-op 发射沿 e9+6k
+    （k=0..19）。每行 5 条，row1/2/3 的 VXOR 分别在 e39/e69/e99；各行 VRED
+    完成写 y 沿 e37/e67/e97/e127。最后 VRED 发射 e123、退休 e128，done 写沿
+    F=e129。LW x5 c130 放行→e133 写回；BEQ load-use 停 1 拍后 not taken；
+    LW x6..x9 的 ID 拍 c133..c136，写沿 e136/e137/e138/e139。
+    N=139：e138 时 x8=110、x9=0，e139 时 x9=150。再跑 10 拍查迟到写。
+    """
+    await boot(dut, "matvec_4x4.hex")
+    x_values = [1, 2, 3, 4]
+    w_rows = [
+        [1, 2, 3, 4],
+        [5, 6, 7, 8],
+        [9, 10, 11, 12],
+        [13, 14, 15, 16],
+    ]
+    for i, value in enumerate(x_values):
+        dut.dmem[i].value = value
+    for r, row in enumerate(w_rows):
+        for c, value in enumerate(row):
+            dut.dmem[4 + 4 * r + c].value = value
+    for i in range(20, 24):
+        dut.dmem[i].value = 0
+    descriptor = [0, 16, 80, 4, 4, 0]
+    for i, value in enumerate(descriptor):
+        dut.dmem[28 + i].value = value
+
+    expected_y = [sum(w * x for w, x in zip(row, x_values)) for row in w_rows]
+    assert expected_y == [30, 70, 110, 150]
+    last_partial = [w * x for w, x in zip(w_rows[-1], x_values)]
+    packed_partial = sum(value << (32 * i) for i, value in enumerate(last_partial))
+    expected_dmem = {
+        **{i: value for i, value in enumerate(x_values)},
+        **{4 + 4 * r + c: value for r, row in enumerate(w_rows)
+           for c, value in enumerate(row)},
+        **{20 + r: value for r, value in enumerate(expected_y)},
+        **{28 + i: value for i, value in enumerate(descriptor)},
+    }
+    expected_dmem[33] = 1
+    expected_regs = {
+        5: 1, 6: expected_y[0], 7: expected_y[1], 8: expected_y[2], 9: expected_y[3],
+        **{i: 0 for i in range(32) if i not in (5, 6, 7, 8, 9)},
+    }
+    expected_vregs = {
+        0: 0, 1: 0x000000100000000F0000000E0000000D,
+        2: 0x00000004000000030000000200000001,
+        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+    }
+
+    await run_cycles(dut, 126)
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, {**expected_dmem, 23: 0, 33: 0})
+
+    await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 33: 0})
+
+    await run_cycles(dut, 2)
+    check_dmem(dut, expected_dmem)
+    check_regs(dut, {i: 0 for i in range(32)})
+
+    await run_cycles(dut, 4)
+    check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
+
+    await run_cycles(dut, 3)
+    check_regs(dut, {5: 1, 6: 30, **{i: 0 for i in range(32)
+                                    if i not in (5, 6)}})
+
+    await run_cycles(dut, 1)
+    check_regs(dut, {5: 1, 6: 30, 7: 70,
+                     **{i: 0 for i in range(32) if i not in (5, 6, 7)}})
+
+    await run_cycles(dut, 1)
+    check_regs(dut, {5: 1, 6: 30, 7: 70, 8: 110,
+                     **{i: 0 for i in range(32) if i not in (5, 6, 7, 8)}})
+    assert read_reg(dut, 9) == 0, "第 138 拍 x9 不应已写回"
+
+    await run_cycles(dut, 1)
+    check_regs(dut, expected_regs)
+
+    await run_cycles(dut, 10)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+
+@cocotb.test()
+async def test_matvec_3x4(dut):
+    """硬件自主完成 3×4 matvec（matvec_3x4.hex）：R 不必是 4 的倍数。
+
+    预置 dmem[0..3]=x={2,2,2,2}，[4..15]=W 行主序：
+    row0={1,1,1,1}、row1={2,2,2,2}、row2={3,3,3,3}；y=dmem[16..18]=0，
+    dmem[19]=0xDEADBEEF 哨兵；描述符字 24..29={0,16,64,4,3,0}：
+      PC=0  0600400B  VSTART 96(x0)
+      PC=4  07402283  LW x5, 116(x0)     （done）
+      PC=8  FE028EE3  BEQ x5, x0, -4
+      PC=12 04002303  LW x6, 64(x0)      （y0）
+      PC=16 04402383  LW x7, 68(x0)      （y1）
+      PC=20 04802403  LW x8, 72(x0)      （y2）
+      PC=24 0000006F  JAL x0, 0
+
+    golden：逐行 sum(W[r][c]*x[c]) = {8,16,24}；vregs[3]={6,6,6,6}。
+    多写一行会同时破坏 dmem[19] 哨兵（值红）与 N（周期红），双重卡死。
+
+    逐拍推导：E0=e2，取数 e3..e8；M=3×5=15，micro-op 发射沿 e9+6k。
+    最后 VRED 发射 e93、完成写 y2 沿 e97、退休 e98，done 写沿 F=e99。
+    LW x5 c100 放行→e103 写回；BEQ load-use 停 1 拍；LW x6..x8 的 ID 拍
+    c103..c105，写沿 e106/e107/e108。N=108：e107 时 x7=16、x8=0，e108 时
+    x8=24。再跑 10 拍查哨兵与迟到写。
+    """
+    await boot(dut, "matvec_3x4.hex")
+    x_values = [2, 2, 2, 2]
+    w_rows = [[1, 1, 1, 1], [2, 2, 2, 2], [3, 3, 3, 3]]
+    for i, value in enumerate(x_values):
+        dut.dmem[i].value = value
+    for r, row in enumerate(w_rows):
+        for c, value in enumerate(row):
+            dut.dmem[4 + 4 * r + c].value = value
+    for i in range(16, 19):
+        dut.dmem[i].value = 0
+    dut.dmem[19].value = 0xDEADBEEF
+    descriptor = [0, 16, 64, 4, 3, 0]
+    for i, value in enumerate(descriptor):
+        dut.dmem[24 + i].value = value
+
+    expected_y = [sum(w * x for w, x in zip(row, x_values)) for row in w_rows]
+    assert expected_y == [8, 16, 24]
+    last_partial = [w * x for w, x in zip(w_rows[-1], x_values)]
+    packed_partial = sum(value << (32 * i) for i, value in enumerate(last_partial))
+    expected_dmem = {
+        **{i: value for i, value in enumerate(x_values)},
+        **{4 + 4 * r + c: value for r, row in enumerate(w_rows)
+           for c, value in enumerate(row)},
+        **{16 + r: value for r, value in enumerate(expected_y)},
+        **{24 + i: value for i, value in enumerate(descriptor)},
+        19: 0xDEADBEEF,
+    }
+    expected_dmem[29] = 1
+    expected_regs = {
+        5: 1, 6: expected_y[0], 7: expected_y[1], 8: expected_y[2],
+        **{i: 0 for i in range(32) if i not in (5, 6, 7, 8)},
+    }
+    expected_vregs = {
+        0: 0, 1: 0x00000003000000030000000300000003,
+        2: 0x00000002000000020000000200000002,
+        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+    }
+
+    await run_cycles(dut, 96)
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, {**expected_dmem, 18: 0, 29: 0})
+
+    await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 29: 0})
+
+    await run_cycles(dut, 2)
+    check_dmem(dut, {**expected_dmem, 29: 1})
+    check_regs(dut, {i: 0 for i in range(32)})
+
+    await run_cycles(dut, 4)
+    check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
+
+    await run_cycles(dut, 3)
+    check_regs(dut, {5: 1, 6: 8,
+                     **{i: 0 for i in range(32) if i not in (5, 6)}})
+
+    await run_cycles(dut, 1)
+    check_regs(dut, {5: 1, 6: 8, 7: 16,
+                     **{i: 0 for i in range(32) if i not in (5, 6, 7)}})
+    assert read_reg(dut, 8) == 0, "第 107 拍 x8 不应已写回"
+
+    await run_cycles(dut, 1)
     check_regs(dut, expected_regs)
 
     await run_cycles(dut, 10)

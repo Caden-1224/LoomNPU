@@ -651,7 +651,7 @@ M3 第四票完成：job FSM 补齐 K>4 的块循环，每行 `VXOR → (VLE W /
 
 ### 里程碑
 
-M3 最后两票合并完成：新增 4 个命令流边界探针（taken 冲刷、停顿时被冲刷、job 级标量重叠、job 后向量复用），RTL 零改动；随后落地公开周期观测文档、ADR/GLOSSARY/规划回写与公开 README 更新。公开仓库 commit `919e7d533bec76d0e85d18856c6361405001e811`，当前 `main` 比 `origin/main` ahead 1，未推送。
+M3 最后两票合并完成：新增 4 个命令流边界探针（taken 冲刷、停顿时被冲刷、job 级标量重叠、job 后向量复用），RTL 零改动；随后落地公开周期观测文档、ADR/GLOSSARY/规划回写与公开 README 更新。公开仓库 commit `919e7d533bec76d0e85d18856c6361405001e811`；2026-12-06 经用户明确确认后推送 `origin/main`，远端 SHA 与本地一致。
 
 ### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
 
@@ -695,5 +695,5 @@ M3 最后两票合并完成：新增 4 个命令流边界探针（taken 冲刷�
 
 - 公开仓库仅含 README / .gitignore / rtl / tb / docs；无 sim_build、VCD、results.xml、pyc、debug 脚本或私有 tracker 文件。公开文档扫描无票号、私有路径、AI 脚手架引用。
 - RTL 无 debug 端口、硬件周期计数器、`$display` / `$finish`；RTL/testbench/hex 为 755，Markdown 为 644。
-- 公开提交 `919e7d533bec76d0e85d18856c6361405001e811`；待推送区间 `95f95fe..919e7d5`，等用户明确确认后推送。
+- 公开提交 `919e7d533bec76d0e85d18856c6361405001e811`；2026-12-06 用户明确确认后执行 `git push origin main`，`git ls-remote --heads origin main` 与本地 `HEAD` 均为 `919e7d533bec76d0e85d18856c6361405001e811`，`main...origin/main` 无 ahead/behind。
 

@@ -2,18 +2,18 @@
 
 M3 复用 M2 的标量前端与解耦向量后端，本文件前 44 项测试与 test_m2.py
 逐字相同：架构期望与精确周期数一字不改，是「挂 job FSM 没有扰动既有
-通路」的强断言。M3 01 新增 2 项空 job 测试，验证 VSTART 提交、6 拍描述符
-取数、向量侧排空、全量钉住与 done 完成上报。
+通路」的强断言。H 节验证空 job 的提交/取数/上报；I 节验证定长单行 matvec、
+VRED 内部归约，以及程序用 SW 写描述符的驱动提交形态。
 
 唯一测试缝与 M0/M1/M2 相同：core_top 顶层接口 clk / rst 加上顶层数组
 （regs / imem / dmem / pc / vregs）。测试只断言架构状态——程序执行后的
 寄存器堆、向量寄存器、数据存储与精确周期数；job FSM 内部状态只用波形看。
 
 周期口径（spec 锁死）：释放复位起数上升沿，到 regs/dmem 首次全部等于期望
-终值。每个测试先跑 N-1 拍确认轮询结果尚未写回，再跑 1 拍确认齐全（两边
-夹逼，防「跑够预算碰巧对」）。done 本身在轮询 LW 写回前 4 拍就已置位，
-因此 N-1 拍应断言 x5 仍为 0、done 已为 1，而不是要求整个 dmem 保持旧值。
-周期推导逐条写在 docstring 里，均为手工计算，不依赖 ISS。
+终值。每个测试先跑 N-1 拍确认终值尚未齐全，再跑 1 拍确认齐全（两边夹逼，
+防「跑够预算碰巧对」）。空 job 的 N-1 检查点是 x5=0、done=1；matvec 的
+N-1 检查点是 done/x5=1、y 已写但 x6=0。周期推导逐条写在 docstring 里，
+均为手工计算，不依赖 ISS。
 
 驱动与观测的 helper 在 common.py（五个核共用），换核只改 Makefile 的 CORE。
 M2 的 VLE32 / VSE32 经指令队列 → 逐 lane 后端 → ROB 按序退休；VMAC/VXOR
@@ -24,12 +24,13 @@ ponytail: 整文件复制 test_m2.py 是刻意近路：44 项必须与 M2 逐字
 「前端与向量后端时序未被命令流逻辑扰动」的强断言；天花板是 fixture 或期望
 修正要两处同步，升级路径是抽共享测试模块。文中沿用 M1b 原文的「02 票」均指
 M1 阶段的 02 票（M1a 流水线）；M2 的向量测试集中在 D/E/F/G 节，M3 的
-命令流测试在 H 节。
+命令流测试在 H/I 节。
 """
 
 import cocotb
 
 from common import boot_fresh as boot
+from common import boot_fresh
 from common import (
     check_dmem,
     check_regs,
@@ -1537,3 +1538,169 @@ async def test_vstart_after_vec(dut):
         i: (i + 1 if i < 4 else 1 if i == 13 else 0)
         for i in range(256)
     })
+
+
+# ---------------------------------------------------------------------------
+# I. M3 02：定长单行 matvec（micro-op 序列 + VRED 内部归约）
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_matvec_1x4(dut):
+    """硬件自主完成 1×4 matvec（matvec_1x4.hex）：逐 lane 部分积再跨 lane 求和。
+
+    预置 dmem[0..3]=x={1,2,3,4}，[4..7]=W={5,6,7,8}，dmem[8]=y[0]=0，
+    dmem[9..11]=0x11111111 哨兵，描述符字 16..21={0,16,32,4,1,0}：
+      PC=0  0400400B  VSTART 64(x0)
+      PC=4  05402283  LW x5, 84(x0)      （done）
+      PC=8  FE028EE3  BEQ x5, x0, -4
+      PC=12 02002303  LW x6, 32(x0)      （y[0]）
+      PC=16 0000006F  JAL x0, 0
+
+    golden：y[0] = sum(w[c]*x[c] for c in range(4)) = 70，与手算
+    1*5 + 2*6 + 3*7 + 4*8 = 5+12+21+32 = 70 交叉核对。VMAC 只产生逐 lane
+    部分积 {5,12,21,32}，必须再由 VRED 跨 lane 求和才是点积。
+
+    逐拍推导：VSTART E0=e2，取数 e3..e8；五条 micro-op 的发射沿为
+    VXOR e9 / VLE v1 e15 / VLE v2 e21 / VMAC e27 / VRED e33。每条发射到
+    下一条相隔 6 拍（lane 4 拍 + 退休 1 拍 + 排空可见性 1 拍）；VMAC 在
+    e32 退休写 v3={5,12,21,32}。VRED 的 work[31:0] 在 lane 拍依次累积
+    5→17→38→70，完成沿 e37 单字写 dmem[8]，e38 退休；done 写沿 F=e39。
+    LW x5 在 c40 放行，e43 写回；BEQ 停 1 拍后 not taken；LW x6 在 e46 写回。
+    N=46：e36 时 y 尚未写，e37 单字写 y=70；e45 时 x5=1 但 x6=0，e46 时
+    x6=70。再跑 10 拍核对哨兵与迟到写。
+    """
+    await boot(dut, "matvec_1x4.hex")
+    x_values = [1, 2, 3, 4]
+    w_values = [5, 6, 7, 8]
+    for i, value in enumerate(x_values):
+        dut.dmem[i].value = value
+    for i, value in enumerate(w_values):
+        dut.dmem[4 + i].value = value
+    for i in range(9, 12):
+        dut.dmem[i].value = 0x11111111
+    descriptor = [0, 16, 32, 4, 1, 0]
+    for i, value in enumerate(descriptor):
+        dut.dmem[16 + i].value = value
+
+    expected_y = sum(w * x for w, x in zip(w_values, x_values))
+    partial_products = [w * x for w, x in zip(w_values, x_values)]
+    assert expected_y == 70
+    packed_partial = sum(value << (32 * i) for i, value in enumerate(partial_products))
+
+    await run_cycles(dut, 36)
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_vregs(dut, {
+        0: 0, 1: 0x00000008000000070000000600000005,
+        2: 0x00000004000000030000000200000001,
+        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_dmem(dut, {
+        **{i: x_values[i] for i in range(4)},
+        **{4 + i: w_values[i] for i in range(4)},
+        **{i: 0x11111111 for i in range(9, 12)},
+        **{16 + i: value for i, value in enumerate(descriptor)},
+        8: 0, 21: 0,
+    })
+
+    await run_cycles(dut, 1)
+    check_dmem(dut, {8: expected_y, 9: 0x11111111, 10: 0x11111111,
+                     11: 0x11111111, 21: 0})
+
+    await run_cycles(dut, 7)
+    check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
+    assert read_reg(dut, 6) == 0, "第 44 拍 x6 不应已写回"
+
+    await run_cycles(dut, 1)
+    check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
+    assert read_reg(dut, 6) == 0, "第 45 拍 x6 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {5: 1, 6: expected_y,
+                     **{i: 0 for i in range(32) if i not in (5, 6)}})
+
+    await run_cycles(dut, 10)
+    check_regs(dut, {5: 1, 6: expected_y,
+                     **{i: 0 for i in range(32) if i not in (5, 6)}})
+    check_vregs(dut, {
+        0: 0, 1: 0x00000008000000070000000600000005,
+        2: 0x00000004000000030000000200000001,
+        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_dmem(dut, {8: expected_y, 9: 0x11111111, 10: 0x11111111,
+                     11: 0x11111111, 21: 1})
+
+
+@cocotb.test()
+async def test_matvec_sw_desc(dut):
+    """驱动提交形态：全部数据与描述符由程序 SW 写入，硬件自主算 y[0]=10。
+
+    testbench 只 boot_fresh，不预置 dmem。程序逐行：
+      PC=0..12   ADDI x1..x4 = 1..4
+      PC=16..44  SW 写 x 到字 0..3、W={1,1,1,1} 到字 4..7
+      PC=48/52   ADDI x7=16、x8=32
+      PC=56..76  SW 写描述符字 16..21={0,16,32,4,1,0}
+      PC=80      0400400B  VSTART 64(x0)
+      PC=84      05402283  LW x5, 84(x0)
+      PC=88      FE028EE3  BEQ x5, x0, -4
+      PC=92      02002303  LW x6, 32(x0)
+      PC=96      0000006F  JAL x0, 0
+
+    golden：y[0] = sum(w*x for w,x in zip([1,1,1,1],[1,2,3,4])) = 10。
+    前 20 条指令无停顿；VSTART 在 ID 看到最后一条 SW 位于 id_ex/ex_mem，
+    按 mem_gate_open 停 2 拍后于 e24 发射。取数 e25..e30；micro-op 发射沿
+    e31/e37/e43/e49/e55，VRED 完成沿 e59 写 y[0]，done 写沿 F=e61。
+    LW x5 在 c62 放行，e65 写回；BEQ load-use 停 1 拍；LW x6 在 e68 写回。
+    N=68：e67 时 x6=0，e68 时 x6=10。再跑 10 拍检查无迟到写。
+    """
+    # 对拍字面量数据，而不是把 golden 只写在注释里。
+    expected_y = sum(w * x for w, x in zip([1] * 4, [1, 2, 3, 4]))
+    assert expected_y == 10
+    descriptor = [0, 16, 32, 4, 1, 0]
+    expected_dmem = {
+        **{i: i + 1 for i in range(4)},
+        **{4 + i: 1 for i in range(4)},
+        **{16 + i: value for i, value in enumerate(descriptor)},
+        8: 0, 21: 0,
+    }
+    expected_regs = {
+        1: 1, 2: 2, 3: 3, 4: 4, 5: 0, 6: 0, 7: 16, 8: 32,
+        **{i: 0 for i in range(32) if i not in (1, 2, 3, 4, 5, 6, 7, 8)},
+    }
+    expected_vregs = {
+        0: 0, 1: 0x00000001000000010000000100000001,
+        2: 0x00000004000000030000000200000001,
+        3: 0x00000004000000030000000200000001,
+        4: 0, 5: 0, 6: 0, 7: 0,
+    }
+
+    await boot_fresh(dut, "matvec_sw_desc.hex")
+
+    await run_cycles(dut, 23)
+    check_regs(dut, expected_regs)
+    check_dmem(dut, expected_dmem)
+
+    await run_cycles(dut, 35)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)
+
+    await run_cycles(dut, 1)
+    expected_dmem[8] = expected_y
+    check_dmem(dut, expected_dmem)
+
+    await run_cycles(dut, 7)
+    expected_regs[5] = 1
+    expected_dmem[21] = 1
+    check_regs(dut, expected_regs)
+    check_dmem(dut, expected_dmem)
+
+    await run_cycles(dut, 1)
+    assert read_reg(dut, 6) == 0, "第 67 拍 x6 不应已写回"
+
+    await run_cycles(dut, 1)
+    expected_regs[6] = expected_y
+    check_regs(dut, expected_regs)
+
+    await run_cycles(dut, 10)
+    check_regs(dut, expected_regs)
+    check_vregs(dut, expected_vregs)
+    check_dmem(dut, expected_dmem)

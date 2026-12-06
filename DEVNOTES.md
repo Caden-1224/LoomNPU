@@ -521,3 +521,39 @@ M3 第一票完成：`make CORE=m3` 新增独立核档，程序发一条 VSTART 
 - `tb/hex/empty_job.hex` `41cbac8e6fba6be7dcd092296ed6ced2`
 - `tb/hex/vstart_after_vec.hex` `c38e97fa006ad80b9e29101245f2c424`
 
+## 2026-12-06 · M3 02 完成（VRED + 定长单行 matvec）
+
+### 里程碑
+
+M3 第二票完成：job FSM 在描述符取数后生成固定五条 micro-op（VXOR → VLE 权重 → VLE 输入 → VMAC → VRED），全部复用 M2 队列、后端、ROB、记分板与 dmem 写口。新增 VRED 内部归约，实现硬件自主完成 1×4 matvec；程序用 SW 写描述符的驱动提交形态也已验证。`make CORE=m3` 48/48 全绿，四档基线不动。公开仓库 commit `e2f806eaad0603c6c58549bdd0dc3b42c91ee2a0`；Windows 私有仓库 commit 见本票 Comments（避免在提交内容中写入自身哈希）。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- `make CORE=m3` clean build：**48/48 PASS，0 fail / 0 skip**（01 票 46 项 + 本票 2 项），无 Verilator warning。
+- 冻结基线：m0 **15/15**、m1a **22/22**、m1b **26/26**、m2 **44/44**，全部 0 fail / 0 skip。
+- 新周期与票面一致：matvec_1x4 **N=46**（micro-op 发射 e9/e15/e21/e27/e33，y 写 e37，done 写 e39，x6 写回 e46）；matvec_sw_desc **N=68**（VSTART 停 2 拍后 e24 发射，micro-op e31/e37/e43/e49/e55，y 写 e59，done 写 e61，x6 写回 e68）。
+- 变异体红/绿：VRED 启动拍不清累加器 → y=75（应为 70），值断言红；FSM 不等排空连发 → x5 在 N−1 提前为 1，周期断言红。两次均恢复 RTL，md5 恢复一致。
+- 46 项既有测试函数经 AST 对比未改变；新增且仅新增 `test_matvec_1x4` / `test_matvec_sw_desc`。
+
+### 实现方法
+
+- `rtl/core_m3.sv`：新增 `gen_step`（3bit，0..4）与定长 `fsm_q_push`；`fsm_push` 只在 J_GEN 且 q/ROB 全空时成立，每拍最多发一条。队列压入使用 `job_active ? fsm_q_push : id_q_push` 互斥 mux；scoreboard 与 pending 对 FSM VLE/VMAC/VXOR/VRED 同规则记账。
+- VRED（op=4，仅内部）启动拍把 128bit work 清零，再把 lane0 写入累加槽；后续 lane 逐拍加到 `work[31:0]`，lane3 完成沿只写 `dmem[addr_word]` 一个字。ROB 以 `is_store=1`、`is_mem=1` 退休，不写 vregs、不清 scoreboard。
+- 保持 01 票空 job：FETCH 末按 `R!=0` 选择 GEN 或 FLAG，R=0 不经额外状态拍，done 写沿仍是 E0+7。该兼容语义写入 RTL 注释与公开 hex README。
+- `tb/test_m3.py` 新增两个 fixture：testbench 预置 descriptor/data 的 1×4，以及 testbench 只 boot_fresh、程序 SW 写全部数据/描述符的提交形态。两项均含 Python golden、哨兵与精确周期两边夹逼，1×4 另有手算交叉核对。
+
+### 踩坑与修复
+
+- 五步序列直接接入后，01 票两个空 job 的 done 提前到 e8/e14（旧测试红）。根因是票面 01 的空 job 与票面 02 的固定五步序列对同一描述符形态给出互斥行为；按已锁死 R 字段区分：R=0 空 job，R>=1 单行 matvec，保留两票回归。
+- 调试中曾误把 VCD 时间戳当作周期编号，短暂怀疑 N=45；显式 e44/e45/e46 检查证明票面 N=46 正确，未放宽断言。
+- code-review：Standards 初稿 3 项（`op` 注释仍写 funct3、非法 step 注释与可发射条件不符、FETCH 末沿注释未含 R 分支）均已修正；另按票面要求把 SW fixture 的字面量 Python golden 可执行化，并合并重复的 regs/dmem 期望字典。Spec 轴未发现功能缺陷或 scope creep，独立复跑 m3 48/48 与四档基线全绿；遗留 0 项。
+- 变异脚本修正：cocotb 1.9.2 的 `make` 包装器在测试 FAIL 时仍返回 0，脚本改为解析 `TESTS=/PASS=/FAIL=/SKIP=` 结果表后退出；两个变异体均实测 `FAIL=1`、脚本退出 1，RTL 恢复 md5 一致。
+
+### md5（Windows 快照与 WSL 终态一致）
+
+- `rtl/core_m3.sv` `673b87bd88f14108231835fe7d141ab5`
+- `tb/test_m3.py` `1f5d9631202ed8ddafc1a8bad2a05d55`
+- `tb/hex/README.md` `887d147771e2c64d5a3b5f806a07307d`
+- `tb/hex/matvec_1x4.hex` `e5e5d69b9f4ed094180521313a212d2e`
+- `tb/hex/matvec_sw_desc.hex` `8cc1490e3997cc0d0bfe28c0e10ac934`
+

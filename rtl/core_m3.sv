@@ -3,8 +3,9 @@
 //
 // 原理：M3 在 M2 核之上增加「提交后硬件自主执行」的控制形态。软件用
 // VSTART 提交 dmem 中 6 字描述符，job FSM 自己取描述符、等向量侧排空，
-// 最后把 done 标志写回 1。标量前端与向量后端的解耦规则保持不变；本票只
-// 打通空 job 的提交/取数/完成上报，不生成计算微操作。数据流如下：
+// 最后把 done 标志写回 1。job FSM 在描述符取数后生成定长单行 matvec 微操作，
+// 全部复用 M2 的队列 / 后端 / ROB / 记分板。R=0 保留空 job；R>=1 时本票只
+// 执行一行 K=4，行/块循环尚未实现。数据流如下：
 //
 //   imem → IF → ID ─┬─→ EX → MEM → WB → regs     标量五级（M1b 规则固化）
 //                   │ 发射 vec_issue
@@ -15,9 +16,9 @@
 //                   ▼
 //              ROB（深度 4，按序退休）→ vregs
 //
-//   VSTART → job FSM（J_FETCH → J_FLAG）→ dmem[done]=1
-//               ▲
-//               └─ 复用 M2 的排空条件与 dmem 写口，不另建数据通路
+//   VSTART → job FSM（J_FETCH → J_GEN → J_FLAG）→ dmem[done]=1
+//               │ 生成 VXOR / VLE / VLE / VMAC / VRED
+//               └─ 复用 M2 的队列、后端、ROB 与 dmem 写口，不另建数据通路
 //
 //   记分板（8bit，每 vreg 一位）：发射置位、退休清位；命中的向量指令在 ID 停。
 //
@@ -174,15 +175,17 @@ module core_top (
     //   后端 FSM（IDLE/RUN）：单执行单元，每条指令固定 4 个 lane 周期，
     //     一拍处理一个 lane；lane 3 完成的同一沿把结果压入 ROB、弹出队列。
 
-    // 队列条目：op + 寄存器编号 + 字地址。op 直接存 funct3 编码：
-    // 000 = VLE32、001 = VSE32（02/03 票）、010 = VMAC、011 = VXOR（04 票）。
+    // 队列条目：op + 寄存器编号 + 字地址。000=VLE32、001=VSE32、
+    // 010=VMAC、011=VXOR 是程序指令；100=VRED 仅由 job FSM 内部生成，
+    // 没有 ISA 编码。VSTART 也占 funct3=100，但它不进队列，不会与 VRED 混淆。
     localparam logic [2:0] OP_VLE  = 3'd0;
     localparam logic [2:0] OP_VSE  = 3'd1;
     localparam logic [2:0] OP_VMAC = 3'd2;
     localparam logic [2:0] OP_VXOR = 3'd3;
+    localparam logic [2:0] OP_VRED = 3'd4;
 
     typedef struct packed {
-        logic [2:0] op;        // 向量操作码 = funct3
+        logic [2:0] op;        // 向量队列操作码；指令来自 funct3，VRED 仅内部使用
         logic [2:0] vd;        // 目的向量寄存器号（低 3 位；VSE 无目的）
         logic [2:0] vs1;       // 第一源（VMAC/VXOR 使用）
         logic [2:0] vs2;       // 第二源；VSE 的存储数据源
@@ -190,8 +193,8 @@ module core_top (
     } vec_q_t;
 
     // ROB 条目：valid/done 区分「已压入」与「可退休」；result 是 128bit
-    // 向量结果；is_store 标记 VSE（存储退休不写 vregs、不清记分板）；
-    // is_mem 标记访存类向量指令（VLE/VSE），退休沿用它递减 pending 计数。
+    // 向量结果；is_store 标记 VSE/VRED（存储退休不写 vregs、不清记分板）；
+    // is_mem 标记访存类向量指令（VLE/VSE/VRED），退休沿用它递减 pending。
     typedef struct packed {
         logic         valid;
         logic         done;
@@ -233,8 +236,9 @@ module core_top (
     // descriptor 是软件与硬件的契约边界：6 个连续字依次放输入基址、权重
     // 基址、输出基址、K、R、done。硬件只用 6 拍把它们读进寄存器，之后按
     // job FSM 自主行动；done 是完成通知，软件用 LW 轮询。
-    // 三个状态覆盖当前骨架：IDLE 等提交，FETCH 逐字取描述符，FLAG 等向量
-    // 侧排空并写 done。J_GEN 编码预留给计算微操作，本票不实现。
+    // 四个状态：IDLE 等提交，FETCH 逐字取描述符，GEN 排空串行生成微操作，
+    // FLAG 等最后一条退休并写 done。R=0 在 FETCH 末直接进 FLAG，保持空 job
+    // 的完成时序；R>=1 才进 GEN。
     localparam logic [1:0] J_IDLE  = 2'd0;
     localparam logic [1:0] J_FETCH = 2'd1;
     localparam logic [1:0] J_GEN   = 2'd2;
@@ -249,6 +253,7 @@ module core_top (
     // ponytail: 省掉描述符数据寄存器的复位树。天花板是复位后不能靠观测
     // 描述符寄存器判断状态；升级路径：若需要确定性上电快照，再补显式复位。
     logic [2:0]  fcnt;
+    logic [2:0]  gen_step;  // 0..4：VXOR / VLE W / VLE x / VMAC / VRED
     logic [7:0]  desc_in_w, desc_w_w, desc_out_w;
     logic [31:0] desc_k, desc_r, desc_done;
     logic [7:0]  desc_fetch_word;
@@ -762,6 +767,7 @@ module core_top (
     logic [127:0] be_vd_val, be_vs1_val, be_vs2_val;
     logic [31:0] be_mul_a, be_mul_b, be_mul_prod;
     vec_q_t      id_q_push;
+    vec_q_t      fsm_q_push;
     rob_t        be_rob_push;
 
     // 完成沿 = 队头指令的 lane 3 结束。弹出跟完成走而不是跟启动走：
@@ -789,7 +795,8 @@ module core_top (
     assign mem_gate_open =
         !(id_ex.valid && (id_ex.mem_read || id_ex.mem_write)) &&
         !(ex_mem.valid && (ex_mem.mem_read || ex_mem.mem_write));
-    assign be_head_is_mem = (q[0].op == OP_VLE) || (q[0].op == OP_VSE);
+    assign be_head_is_mem = (q[0].op == OP_VLE) || (q[0].op == OP_VSE) ||
+                            (q[0].op == OP_VRED);
     // 纯计算向量指令（04 票的 VMAC/VXOR）不受 barrier 约束。
     assign be_gate_open = !be_head_is_mem || mem_gate_open;
 
@@ -846,11 +853,24 @@ module core_top (
                                       : work[32 * be_lane +: 32]) + be_mul_prod;
             end
             OP_VXOR: begin
-                // 4 个 lane 全部覆写，不需要初值（清零惯用法 vd=vd^vd。
-                // 源 vd 在发射时已被记分板保证无未退休写）。
+                // 4 个 lane 全部覆写，不需要初值（清零惯用法 vd=vd^vd）。
+                // 源 vd 在发射时已被记分板保证无未退休写。
                 work_next[32 * be_lane +: 32] =
                     be_vs1_val[32 * be_lane +: 32] ^
                     be_vs2_val[32 * be_lane +: 32];
+            end
+            OP_VRED: begin
+                // VMAC 得到的是逐 lane 部分积，不是点积。VRED 用 work 的
+                // lane0 槽做 32bit 累加器：启动拍清 0 再加 lane0，之后每拍
+                // 加一个 lane。整 128bit 初值必须清掉，不能沿用上一条 work。
+                if (bstate == B_IDLE) begin
+                    work_next = 128'd0;
+                end
+                // 启动拍从 0 开始，不能读上一条 VMAC 残留的 work[31:0]。
+                // 排空串行保证 VRED 执行时 vregs[3] 已是 VMAC 退休后的架构
+                // 值，无需在发射时快照源；这是本票刻意买来的简单性。
+                work_next[31:0] = (bstate == B_IDLE ? 32'd0 : work[31:0]) +
+                                  be_vs1_val[32 * be_lane +: 32];
             end
             default: work_next[32 * be_lane +: 32] = be_lane_rdata;
         endcase
@@ -868,16 +888,69 @@ module core_top (
         id_q_push.addr_word = id_vec_word;
     end
 
-    // 完成条目：单后端按序完成，压入即 done（done 是教学件，也是将来
-    // 乱序完成扩展的预留）。VSE 是存储：is_store=1、result 填 0（退休
-    // 路径据此跳过 vregs 写回）。
+    // v1/v2/v3 是 job scratch：每次 job 覆盖它们，程序不得依赖其跨 job 保值；
+    // v0/v4–v7 不受影响。当前定长序列固定 R=1/K=4，地址直接取描述符寄存器。
+    // VRED 的 vd/vs2 无用途；队列仍要求字段完整，填 0 防止幽灵编号。
+    always_comb begin
+        fsm_q_push.op        = OP_VXOR;
+        fsm_q_push.vd        = 3'd3;
+        fsm_q_push.vs1       = 3'd3;
+        fsm_q_push.vs2       = 3'd3;
+        fsm_q_push.addr_word = 8'd0;
+        case (gen_step)
+            3'd0: ;  // VXOR v3,v3,v3
+            3'd1: begin  // VLE v1, W
+                fsm_q_push.op        = OP_VLE;
+                fsm_q_push.vd        = 3'd1;
+                fsm_q_push.vs1       = 3'd0;
+                fsm_q_push.vs2       = 3'd0;
+                fsm_q_push.addr_word = desc_w_w;
+            end
+            3'd2: begin  // VLE v2, x
+                fsm_q_push.op        = OP_VLE;
+                fsm_q_push.vd        = 3'd2;
+                fsm_q_push.vs1       = 3'd0;
+                fsm_q_push.vs2       = 3'd0;
+                fsm_q_push.addr_word = desc_in_w;
+            end
+            3'd3: begin  // VMAC v3,v1,v2
+                fsm_q_push.op        = OP_VMAC;
+                fsm_q_push.vs1       = 3'd1;
+                fsm_q_push.vs2       = 3'd2;
+            end
+            3'd4: begin  // VRED v3 → y[0]
+                fsm_q_push.op        = OP_VRED;
+                fsm_q_push.vd        = 3'd0;
+                fsm_q_push.vs1       = 3'd3;
+                fsm_q_push.vs2       = 3'd0;
+                fsm_q_push.addr_word = desc_out_w;
+            end
+            default: ;  // 正常路径只走 0..4；默认值仅防 latch，不改变发射状态
+        endcase
+    end
+
+    // job FSM 的排空串行发射条件：只有队列与 ROB 都空才发下一条。上一条
+    // 退休沿把 rob_count 清 0，下一拍组合逻辑才看得到，所以相邻发射固定
+    // 相隔 6 拍。job_active 已钉住程序向量指令，FSM 是唯一生产者。
+    // ponytail: 每条 micro-op 等完全退休再发，job 内没有重叠；天花板是比
+    // 记分板感知的重叠生成慢。升级路径：源就绪时提前生成，并保留按序退休。
+    logic fsm_push;
+    assign fsm_push = (jstate == J_GEN) &&
+                      (q_count == 3'd0) && (rob_count == 3'd0);
+
+    // 完成条目：单后端按序完成，压入即 done。VSE/VRED 都是存储语义：
+    // is_store=1 让退休只弹 ROB、不写 vregs；VRED 的 dmem 写已在完成沿发生。
+    // is_mem 由 be_head_is_mem 统一给出，VRED 也参与 pending 计数。
+    logic be_head_is_store;
+    assign be_head_is_store = be_head_store || (q[0].op == OP_VRED);
+
     always_comb begin
         be_rob_push.valid    = 1'b1;
         be_rob_push.done     = 1'b1;
-        be_rob_push.is_store = be_head_store;
+        be_rob_push.is_store = be_head_is_store;
         be_rob_push.is_mem   = be_head_is_mem;
         be_rob_push.vd       = q[0].vd;
-        be_rob_push.result   = be_head_store ? 128'd0 : work_next;
+        be_rob_push.result   = be_head_is_store ? 128'd0 : work_next;
     end
 
     // 队列 next：先整体前移（弹出），再在尾部追加（压入）。压入位置 =
@@ -893,11 +966,12 @@ module core_top (
         end
         // 压入索引取 2 位：发射预算保证压入时 q_count ≤ 3（q+rob<4），
         // 有弹出时更小，所以 [1:0] 不会截掉有效位。
-        if (vec_issue) begin
-            q_next[q_count[1:0] - (be_complete ? 2'd1 : 2'd0)] = id_q_push;
+        if (vec_issue || fsm_push) begin
+            q_next[q_count[1:0] - (be_complete ? 2'd1 : 2'd0)] =
+                job_active ? fsm_q_push : id_q_push;
         end
         q_count_next = q_count - (be_complete ? 3'd1 : 3'd0) +
-                       (vec_issue ? 3'd1 : 3'd0);
+                       ((vec_issue || fsm_push) ? 3'd1 : 3'd0);
     end
 
     // ROB next：与队列同款——退休（队头弹出）与压入可在同一沿发生。
@@ -919,25 +993,29 @@ module core_top (
                          (be_complete ? 3'd1 : 3'd0);
     end
 
-    // 记分板 next：发射置位（VLE/VMAC/VXOR 有目的 vd；VSE 是存储不置位）、
-    // 退休清位（is_store 的退休不碰记分板）。同一沿对同一位的置位与清位
-    // 不可能发生（要发射的 vd 会被 vec_sb_hit 挡住），非阻塞赋值天然安全；
-    // 这里让退休写在后面，万一将来规则放宽也以「已退休」为准。
+    // 记分板 next：程序指令与 FSM 微操作同一规则——VLE/VMAC/VXOR 置 vd，
+    // VSE/VRED 无目的不置位；退休清位不变。排空串行保证 FSM 发射时 sb 已清，
+    // 这里仍显式记账，维持「有未退休写就有位」的不变式。
     always_comb begin
         scoreboard_next = scoreboard;
-        if (vec_issue && (id_is_vle || id_is_vmac || id_is_vxor)) begin
-            scoreboard_next[id_vd] = 1'b1;
+        if ((vec_issue && (id_is_vle || id_is_vmac || id_is_vxor)) ||
+            (fsm_push && ((fsm_q_push.op == OP_VLE) ||
+                          (fsm_q_push.op == OP_VMAC) ||
+                          (fsm_q_push.op == OP_VXOR)))) begin
+            scoreboard_next[job_active ? fsm_q_push.vd : id_vd] = 1'b1;
         end
         if (rob_retire && !rob[0].is_store) begin
             scoreboard_next[rob[0].vd] = 1'b0;
         end
     end
 
-    // pending 计数 next：向量访存发射 +1、退休 -1，同沿既发既退在这里
-    // 统一结算。上界由发射预算保证（在飞向量访存 ≤ 4），3bit 足够。
+    // pending 计数 next：VLE/VSE/VRED 发射 +1、退休 -1。VRED 虽然只写
+    // 一个字，仍占一个后端访存周期，必须参与同一 barrier 记账。
     always_comb begin
         pending_vec_mem_next = pending_vec_mem +
-            ((vec_issue && id_vec_is_mem) ? 3'd1 : 3'd0) -
+            ((vec_issue && id_vec_is_mem) ? 3'd1 : 3'd0) +
+            ((fsm_push && ((fsm_q_push.op == OP_VLE) ||
+                           (fsm_q_push.op == OP_VRED))) ? 3'd1 : 3'd0) -
             ((rob_retire && rob[0].is_mem) ? 3'd1 : 3'd0);
     end
 
@@ -981,6 +1059,7 @@ module core_top (
             job_active       <= 1'b0;
             desc_word        <= 8'd0;
             fcnt             <= 3'd0;
+            gen_step         <= 3'd0;
         end else begin
             // WB：写寄存器堆。rd==0 的写入被丢弃（x0 硬连线零），这是流水线
             // 化之后仍然成立的写守卫。
@@ -999,13 +1078,10 @@ module core_top (
                 dmem[ex_mem.alu_result[9:2]] <= ex_mem.store_data;
             end
 
-            // 后端 VSE 逐 lane 写 dmem。与上面的标量 SW 写共用同一数组、
-            // 同一时序块：两个 if 同沿写同一数组在 SV 里合法，且互斥由
-            // 双向 barrier 保证——向量 VSE 在飞时 pending≠0，标量 SW 被
-            // 钉在 ID；标量访存在 EX/MEM 时后端不启动。互斥是契约，不加
-            // 硬件互锁逻辑。lane 0 写在启动沿（be_active 含 IDLE 启动拍），
-            // 漏了会差一拍。
-            //
+            // 后端 VSE 逐 lane 写 dmem。与标量 SW 共用同一时序块，互斥由
+            // 双向 barrier 保证：VSE 在飞时标量 SW 被钉在 ID，标量访存在
+            // EX/MEM 时后端不启动。lane0 写在启动沿（be_active 含启动拍）。
+            // VRED 是完成沿单字写，与 VSE 的 op 不同，写口天然互斥。
             // ponytail: 不建独立向量写口 + 仲裁 mux，直接并进标量写口，
             // 是改动最小、波形最直观的近路。天花板：互斥靠 barrier 而非
             // 硬件检查，同沿双写会静默丢一个（测试会抓到）；单写口也限制
@@ -1013,6 +1089,12 @@ module core_top (
             // 检测真要上时一并做，M2 不做。
             if (be_active && be_head_store) begin
                 dmem[be_word] <= be_vs2_val[32 * be_lane +: 32];
+            end
+
+            // VRED 是单字写：只在 lane3 完成沿把归约和写进 dmem，不能像
+            // VSE 那样逐 lane 写四个字。它与 VSE 的 op 不同，写口天然互斥。
+            if (be_complete && (q[0].op == OP_VRED)) begin
+                dmem[q[0].addr_word] <= work_next[31:0];
             end
 
             // J_FLAG 写 done：该拍 job_active 仍为 1，标量 SW 被钉在 ID，
@@ -1102,15 +1184,16 @@ module core_top (
             scoreboard      <= scoreboard_next;
             pending_vec_mem <= pending_vec_mem_next;
 
-            // ---- M3 job FSM：提交沿锁存描述符索引，FETCH 逐字读入，FLAG 置 done ----
+            // ---- M3 job FSM：FETCH → GEN（R>0）或 FLAG（R=0）→ IDLE ----
             // 发射沿把字节地址转成字索引（低 2 位按 LW/SW 同款忽略）；6 拍
-            // FETCH 每拍读一个字，fcnt==5 的沿进 FLAG。FLAG 等 q+rob 全空，
-            // 下一拍硬件才看到退休沿后的计数变化，写 done 并清 job_active。
+            // FETCH 每拍读一个字，fcnt==5 的沿按 R 进入 GEN 或 FLAG。FLAG 等
+            // q+rob 全空，下一拍硬件才看到退休沿后的计数变化，写 done 并清 job_active。
             if (vstart_issue) begin
                 desc_word  <= id_vec_word;
                 job_active <= 1'b1;
                 jstate     <= J_FETCH;
                 fcnt       <= 3'd0;
+                gen_step   <= 3'd0;
             end else begin
                 case (jstate)
                     J_FETCH: begin
@@ -1125,7 +1208,19 @@ module core_top (
                         endcase
                         fcnt <= fcnt + 3'd1;
                         if (fcnt == 3'd5) begin
-                            jstate <= J_FLAG;
+                            // R=0 保留 01 票空 job 的完成沿；R>=1 进入本票
+                            // 定长单行序列。行循环在下一票实现。
+                            jstate <= (desc_r != 32'd0) ? J_GEN : J_FLAG;
+                            gen_step <= 3'd0;
+                        end
+                    end
+                    J_GEN: begin
+                        if (fsm_push) begin
+                            if (gen_step == 3'd4) begin
+                                jstate <= J_FLAG;
+                            end else begin
+                                gen_step <= gen_step + 3'd1;
+                            end
                         end
                     end
                     J_FLAG: begin
@@ -1134,7 +1229,7 @@ module core_top (
                             jstate     <= J_IDLE;
                         end
                     end
-                    default: ;  // J_IDLE（以及本票未实现的 J_GEN）保持
+                    default: ;  // J_IDLE 保持；非法状态不产生副作用
                 endcase
             end
 

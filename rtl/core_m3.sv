@@ -5,7 +5,8 @@
 // VSTART 提交 dmem 中 6 字描述符，job FSM 自己取描述符、等向量侧排空，
 // 最后把 done 标志写回 1。job FSM 在描述符取数后按行生成 matvec 微操作，
 // 全部复用 M2 的队列 / 后端 / ROB / 记分板。R=0 保留空 job；R>=1 时按行
-// 执行 K=4 的 matvec，块循环尚未实现。数据流如下：
+// 执行 matvec，每行再按 4 元素块迭代，acc 跨块保持、输入指针每行复位。
+// 数据流如下：
 //
 //   imem → IF → ID ─┬─→ EX → MEM → WB → regs     标量五级（M1b 规则固化）
 //                   │ 发射 vec_issue
@@ -16,8 +17,8 @@
 //                   ▼
 //              ROB（深度 4，按序退休）→ vregs
 //
-//   VSTART → job FSM（J_FETCH → J_GEN[逐行] → J_FLAG）→ dmem[done]=1
-//               │ 每行生成 VXOR / VLE / VLE / VMAC / VRED，行指针 += K
+//   VSTART → job FSM（J_FETCH → J_GEN[行/块循环] → J_FLAG）→ dmem[done]=1
+//               │ 每行 VXOR，块间 VLE/VLE/VMAC，行尾 VRED；指针全用 +=
 //               └─ 复用 M2 的队列、后端、ROB 与 dmem 写口，不另建数据通路
 //
 //   记分板（8bit，每 vreg 一位）：发射置位、退休清位；命中的向量指令在 ID 停。
@@ -260,6 +261,9 @@ module core_top (
     // ponytail: 计数器与指针都截到 8bit；天花板是 R/K 规模受存储容量约束。
     // 升级路径：加宽指针并参数化 dmem（档位三），本票测试不跨 256 字边界。
     logic [7:0]  row_cnt, w_row_ptr;
+    // K>4 时，每行拆成多个 4 元素块。acc 只在行首清零、跨块保持；
+    // 权重与输入块指针每块 +=4，输入指针每行重新回到 desc_in_w。
+    logic [7:0]  chunk_cnt, w_chunk_ptr, x_chunk_ptr, chunks_minus1;
     logic [7:0]  desc_in_w, desc_w_w, desc_out_w;
     logic [31:0] desc_k, desc_r, desc_done;
     logic [7:0]  desc_fetch_word;
@@ -895,8 +899,8 @@ module core_top (
     end
 
     // v1/v2/v3 是 job scratch：每次 job 覆盖它们，程序不得依赖其跨 job 保值；
-    // v0/v4–v7 不受影响。每行都从 VXOR 开始，acc 不跨行残留；K=4 时块内
-    // 偏移恒 0，VLE 权重直接取当前行的 w_row_ptr，VRED 写 y[row_cnt]。
+    // v0/v4–v7 不受影响。每行都从 VXOR 开始，acc 不跨行残留；块内偏移由
+    // w_chunk_ptr/x_chunk_ptr 递推，VMAC 保持 acc，最后 VRED 写 y[row_cnt]。
     // VRED 的 vd/vs2 无用途；队列仍要求字段完整，填 0 防止幽灵编号。
     always_comb begin
         fsm_q_push.op        = OP_VXOR;
@@ -911,14 +915,14 @@ module core_top (
                 fsm_q_push.vd        = 3'd1;
                 fsm_q_push.vs1       = 3'd0;
                 fsm_q_push.vs2       = 3'd0;
-                fsm_q_push.addr_word = w_row_ptr;
+                fsm_q_push.addr_word = w_chunk_ptr;
             end
             3'd2: begin  // VLE v2, x
                 fsm_q_push.op        = OP_VLE;
                 fsm_q_push.vd        = 3'd2;
                 fsm_q_push.vs1       = 3'd0;
                 fsm_q_push.vs2       = 3'd0;
-                fsm_q_push.addr_word = desc_in_w;
+                fsm_q_push.addr_word = x_chunk_ptr;
             end
             3'd3: begin  // VMAC v3,v1,v2
                 fsm_q_push.op        = OP_VMAC;
@@ -1069,6 +1073,10 @@ module core_top (
             gen_step         <= 3'd0;
             row_cnt          <= 8'd0;
             w_row_ptr        <= 8'd0;
+            chunk_cnt        <= 8'd0;
+            w_chunk_ptr      <= 8'd0;
+            x_chunk_ptr      <= 8'd0;
+            chunks_minus1    <= 8'd0;
         end else begin
             // WB：写寄存器堆。rd==0 的写入被丢弃（x0 硬连线零），这是流水线
             // 化之后仍然成立的写守卫。
@@ -1218,30 +1226,52 @@ module core_top (
                         fcnt <= fcnt + 3'd1;
                         if (fcnt == 3'd5) begin
                             // R=0 保留 01 票空 job 的完成沿；R>=1 进入
-                            // 行循环。每次 FETCH 都从描述符重新初始化行状态，
-                            // 不依赖复位值，后续多 job 才能正确重启。
+                            // 行/块循环。每次 FETCH 都从描述符重新初始化所有
+                            // 生成器状态，不依赖复位值，多 job 才不会串状态。
                             jstate <= (desc_r != 32'd0) ? J_GEN : J_FLAG;
                             gen_step <= 3'd0;
                             row_cnt  <= 8'd0;
                             w_row_ptr <= desc_w_w;
+                            // K>>2 是块数；FETCH 末沿锁存块数−1，GEN 不再
+                            // 做除法/移位。K>=4 且为 4 的倍数，减 1 不下溢。
+                            chunks_minus1 <= desc_k[9:2] - 8'd1;
+                            chunk_cnt   <= 8'd0;
+                            w_chunk_ptr <= desc_w_w;
+                            x_chunk_ptr <= desc_in_w;
                         end
                     end
                     J_GEN: begin
                         if (fsm_push) begin
-                            if (gen_step == 3'd4) begin
-                                // 比较 R−1 而不是 row_cnt+1==R：最后一行
-                                // 不会多做一次 8bit 加法，也不会把回绕误当进位。
-                                // R 的有效范围与 256 字存储一致，截低 8bit。
-                                if (row_cnt == (desc_r[7:0] - 8'd1)) begin
-                                    jstate <= J_FLAG;
-                                end else begin
-                                    row_cnt   <= row_cnt + 8'd1;
-                                    w_row_ptr <= w_row_ptr + desc_k[7:0];
-                                    gen_step  <= 3'd0;
+                            case (gen_step)
+                                3'd3: begin  // VMAC：末块→VRED，否则下一块
+                                    // acc 跨块保持：块间不回 step0，VXOR 只在
+                                    // 行首执行。输入块指针每块前进 4，行首再复位。
+                                    if (chunk_cnt == chunks_minus1) begin
+                                        gen_step <= 3'd4;
+                                    end else begin
+                                        chunk_cnt   <= chunk_cnt + 8'd1;
+                                        w_chunk_ptr <= w_chunk_ptr + 8'd4;
+                                        x_chunk_ptr <= x_chunk_ptr + 8'd4;
+                                        gen_step    <= 3'd1;
+                                    end
                                 end
-                            end else begin
-                                gen_step <= gen_step + 3'd1;
-                            end
+                                3'd4: begin  // VRED：推进到下一行或结束
+                                    // 比较 R−1 而不是 row_cnt+1==R：最后一行
+                                    // 不会多做一次 8bit 加法，也不会把回绕误当进位。
+                                    // R 的有效范围与 256 字存储一致，截低 8bit。
+                                    if (row_cnt == (desc_r[7:0] - 8'd1)) begin
+                                        jstate <= J_FLAG;
+                                    end else begin
+                                        row_cnt   <= row_cnt + 8'd1;
+                                        w_row_ptr <= w_row_ptr + desc_k[7:0];
+                                        gen_step  <= 3'd0;
+                                        chunk_cnt   <= 8'd0;
+                                        w_chunk_ptr <= w_row_ptr + desc_k[7:0];
+                                        x_chunk_ptr <= desc_in_w;
+                                    end
+                                end
+                                default: gen_step <= gen_step + 3'd1;
+                            endcase
                         end
                     end
                     J_FLAG: begin

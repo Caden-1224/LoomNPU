@@ -1,0 +1,49 @@
+{
+  "bss": {
+    "end": 66596,
+    "section": ".bss",
+    "start": 66572
+  },
+  "dmem_words": 259,
+  "elf": "ops_vec.elf",
+  "entry": 0,
+  "full_dmem_words": 16384,
+  "full_imem_words": 4096,
+  "imem_words": 4096,
+  "mnemonics": {
+    "addi": 26,
+    "andi": 1,
+    "auipc": 3,
+    "bgeu": 1,
+    "bltu": 1,
+    "bne": 1,
+    "jal": 2,
+    "jalr": 4,
+    "lui": 11,
+    "lw": 1,
+    "sw": 11,
+    "vstart": 1
+  },
+  "stack": {
+    "bottom": 129792,
+    "top": 130816
+  },
+  "symbols": {
+    "__bss_end": 66596,
+    "__bss_start": 66572,
+    "__stack_bottom": 129792,
+    "__stack_top": 130816,
+    "_entry": 0,
+    "c_start": 12,
+    "desc": 66572,
+    "int8_matvec": 184,
+    "ops_app_done": 66560,
+    "ops_app_pad": 66564,
+    "ops_dot4_out": 66016,
+    "ops_dot_out": 65856,
+    "ops_mv_out": 65984,
+    "ops_w5": 65824,
+    "ops_wmv": 65888,
+    "ops_x": 65792
+  }
+}

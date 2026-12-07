@@ -24,6 +24,18 @@ _Avoid_: 完整 RV32M（当前只实现 MUL）
 同一份 `rtl/core_m2.sv` 在 `VECTOR_EN=0` 下的 elaboration 配置：保留 M1b 五级标量前端并共享 `MUL`，向量后端在 generate 分支中剥离。测试不观测 `vregs`；`loop.hex` 仍为 28 拍。
 _Avoid_: 独立标量核文件（m2s 与 m2 同源）
 
+**int8 ops（int8 点积 / 矩阵乘）**:
+`tb/bare/int8ops.h` 的单一 API `int8_matvec(x, w, y, k, r)`：R 行 × K 列的 int8 矩阵乘（`K=1` 即点积），int32 累加按回绕处理。两档各有一份实现（标量 `mul` / 描述符 + `VLE32`/`VMAC`/`VXOR`/`VRED`），C 调用点与结果逐元素一致。行步长是 `kpad`，不是 `k`。
+_Avoid_: GEMM / 矩阵乘加速器（当前只是 R×K 的小内核，且向量档在小尺度上不快）
+
+**kpad**:
+权重行之间实际的 32bit 字数步长，`kpad = (k + 3) & ~3`，即向上取整到 4 的倍数。后端按 4 lane 的 chunk 取数，行首必须落在 chunk 边界；C 的标量实现也按 `kpad` 走，两档对同一份权重内存的解释才一致。传 `k` 而不是 `kpad` 会让第二行起读错位（实测 dot 由 `-246` 变 `-241`）。
+_Avoid_: 补齐（补齐只是手段，`kpad` 是行步长这个契约）
+
+**指令白名单（instruction allow-list）**:
+`tb/bare/elf2img.py` 的 `ALLOWED`：映像里允许出现的助记符集合。它的定义与 `rtl/core_m3.sv` 的译码同源——放行「RTL 真的译码」且「产物真的出现」的交集；未译码的指令在 RTL 里是 NOP，所以必须由审计在仿真之前拦下。新增一条指令 = 译码（`EXT_ISA` 门控）+ 白名单一行 + 直方图确认；语义与流水线依赖再由手写汇编夹具（`tb/bare/isa_probe.S`）跑边角值钉住，不能只靠 C 产物顺手覆盖。
+_Avoid_: RV32I 全集放行、按 opcode 放水（审计会失去意义）
+
 **加速比（周期数比口径）**:
 同一 kernel、同一数据、同一结果地址在两档下的实测周期数之比。本项目的 16 元素点积为 `N_scalar / N_vector = 182 / 92 ≈ 1.98×`；只表示 Verilator 仿真周期数，不表示频率、功耗或面积收益。
 _Avoid_: 性能提升 X×、加速 X×（没有「周期数比」限定时）

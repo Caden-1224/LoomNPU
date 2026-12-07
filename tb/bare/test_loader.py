@@ -27,6 +27,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HEX = os.path.join(HERE, "..", "hex")
 OUT = os.path.join(HEX, "bare_probe")
 JOB = os.path.join(HEX, "bare_job")
+OPS = {"s3s": os.path.join(HEX, "bare_ops_s3s"), "s3": os.path.join(HEX, "bare_ops_s3")}
+ISA_ELF = os.path.join(HERE, "isa.elf")
+ISA = os.path.join(HEX, "bare_isa")
 OBJDUMP = elf2img.TOOL["objdump"]
 
 failures = []
@@ -113,6 +116,102 @@ def check_job_probe():
                   f"{len(committed)} vs {len(fresh)} 字")
 
 
+# 票 03 的布局表（ops.ld 的另一面）：字索引 → 缓冲区长度。地址表与长度分开
+# 写，才能同时钉住「在哪儿」和「没有压到下一个缓冲区」。
+OPS_WORDS = {"ops_x": (64, 8), "ops_w5": (72, 8), "ops_dot_out": (80, 3),
+             "ops_wmv": (88, 24), "ops_mv_out": (112, 5), "ops_dot4_out": (120, 3),
+             "ops_app_done": (256, 1), "ops_app_pad": (257, 2)}
+# 镜像里的哨兵字（声明初值，不是仿真预置）。
+OPS_SENTINELS = {(0x10140, 0xA11A0001), (0x10148, 0xA11A0002),
+                 (0x101C0, 0xA11B0001), (0x101D0, 0xA11B0002),
+                 (0x101E0, 0xA11C0001), (0x101E8, 0xA11C0002),
+                 (0x10404, 0xA11D0001), (0x10408, 0xA11D0002)}
+
+
+def check_ops_images():
+    """票 03 的两份映像（tb/bare/ops_probe.c + ops.ld，算子实现分两版）。"""
+    for tier, prefix in (("s3s", "ops_scalar.elf"), ("s3", "ops_vec.elf")):
+        elf = os.path.join(HERE, prefix)
+        print(f"== 正向：{os.path.basename(elf)}（int8 算子，{tier}）")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "bare_ops_" + tier)
+            meta = elf2img.build(elf, out)
+            imem = [int(l, 16) for l in open(out + ".imem.hex")]
+            dmem = [int(l, 16) for l in open(out + ".dmem.hex")]
+            hist = meta["mnemonics"]
+            syms = meta["symbols"]
+
+            check(f"[{tier}] 入口 = 0", meta["entry"] == 0, f"entry={meta['entry']:#x}")
+            # 符号地址 = 布局表：测试的 dmem 字索引全部从这份符号表换算，
+            # 所以「布局脚本改了测试却没改」在这里就会被拦住。
+            for name, (word, size) in OPS_WORDS.items():
+                want = 0x10000 + 4 * word
+                check(f"[{tier}] {name} 在字 {word}（{size} 字）",
+                      syms.get(name) == want, f"{syms.get(name) and hex(syms[name])} != {want:#x}")
+                check(f"[{tier}] {name} 4 字节对齐", syms.get(name, 1) % 4 == 0)
+            spans = sorted((w, w + n, n) for w, n in OPS_WORDS.values())
+            overlap = [(a, b) for (a, b, _), (c, _, _) in zip(spans, spans[1:]) if b > c]
+            check(f"[{tier}] 八个缓冲区互不重叠", not overlap, f"{overlap}")
+            check(f"[{tier}] 应用标志在旧 256 字边界之上",
+                  syms["ops_app_done"] >= 0x10400, f"{syms['ops_app_done']:#x}")
+
+            # 镜像内容：输入与权重全是 0（由仿真预置），哨兵在各自位置且互不相同。
+            zero_words = [w for name in ("ops_x", "ops_w5", "ops_wmv")
+                          for w in range(OPS_WORDS[name][0], sum(OPS_WORDS[name]))]
+            check(f"[{tier}] 输入/权重镜像初值全 0（不烘向量）",
+                  all(dmem[w] == 0 for w in zero_words), f"{[dmem[w] for w in zero_words]}")
+            sent = [(syms_w, v) for (addr, v) in OPS_SENTINELS
+                    for syms_w in [(addr - 0x10000) // 4]]
+            check(f"[{tier}] 哨兵值在原位",
+                  all(dmem[w] == v for w, v in sent),
+                  f"{[(w, hex(dmem[w]), hex(v)) for w, v in sent if dmem[w] != v]}")
+            check(f"[{tier}] 哨兵互不相同", len({v for _, v in sent}) == len(sent))
+            check(f"[{tier}] dmem 259 字（到字 258 为止）", len(dmem) == 259, f"{len(dmem)}")
+            check(f"[{tier}] imem 整块 4096 字", len(imem) == meta["full_imem_words"],
+                  f"{len(imem)}")
+
+            # 两档的实现差异必须能在指令直方图上看出来：s3s 只有标量乘法，
+            # s3 只有 VSTART（一份内核、三个调用点），没有 mul。
+            if tier == "s3s":
+                check("[s3s] 有标量 mul（MUL 循环）", hist.get("mul", 0) >= 1, f"{hist}")
+                check("[s3s] 没有 VSTART", hist.get("vstart", 0) == 0, f"{hist}")
+                check("[s3s] 掩码/地址缩放/有符号分支都出现",
+                      all(hist.get(m, 0) >= 1 for m in ("andi", "slli", "bge")), f"{hist}")
+            else:
+                check("[s3] 有 VSTART", hist.get("vstart", 0) >= 1, f"{hist}")
+                check("[s3] 没有标量 mul（算术全在后端）", hist.get("mul", 0) == 0, f"{hist}")
+                bss = meta["bss"] or {}
+                check("[s3] 描述符在 .bss（镜像不含）",
+                      bss.get("start") == 0x1040C and bss.get("end", 0) > 0x1040C,
+                      f"{bss}")
+
+            # 防漂移：提交的字镜像就是这次重编的结果（钉住 C / ops.ld / 工具链）。
+            committed_prefix = OPS[tier]
+            for suffix, fresh in ((".imem.hex", imem), (".dmem.hex", dmem)):
+                committed = [int(l, 16) for l in open(committed_prefix + suffix)]
+                check(f"[{tier}] 提交的 bare_ops_{tier}{suffix} 与重编一致",
+                      committed == fresh, f"{len(committed)} vs {len(fresh)} 字")
+
+
+def check_isa_image():
+    """票 03 定向验收的汇编映像（isa_probe.S）：只该用票 03 补的那三条指令。"""
+    print("== 正向：isa.elf（andi/slli/bge 边角，纯汇编）")
+    with tempfile.TemporaryDirectory() as tmp:
+        meta = elf2img.build(ISA_ELF, tmp + "/bare_isa")
+        hist = meta["mnemonics"]
+        check("入口 = 0", meta["entry"] == 0, f"{meta['entry']:#x}")
+        check("imem 整块 4096 字", meta["full_imem_words"] == 4096)
+        # 这份映像只该用票 03 新补的三条 + 拼装它们的基础指令；出现 mul/vstart
+        # 说明有人把别的程序链进来了（或者编译器偷偷换了指令）。
+        for m, at_least in (("andi", 3), ("slli", 3), ("bge", 4)):
+            check(f"至少 {at_least} 条 {m}", hist.get(m, 0) >= at_least, f"{hist}")
+        check("没有 mul", hist.get("mul", 0) == 0, f"{hist}")
+        check("没有 vstart", hist.get("vstart", 0) == 0, f"{hist}")
+        # dmem 镜像为空：所有结果都是运行期算出来再写的，镜像里一个字都不烘。
+        dmem = [int(l, 16) for l in open(tmp + "/bare_isa.dmem.hex")]
+        check("dmem 镜像 0 字（结果全靠运行期写）", dmem == [], f"{len(dmem)}")
+
+
 def main():
     probe = os.path.join(HERE, "probe.elf")
     print(f"== 正向：{os.path.basename(probe)}")
@@ -175,6 +274,8 @@ def main():
                   ["0x0005500b", "不在白名单", ".text"])
 
     check_job_probe()
+    check_ops_images()
+    check_isa_image()
 
     print()
     if failures:

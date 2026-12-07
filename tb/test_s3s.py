@@ -17,7 +17,9 @@
 import cocotb
 
 from common import bare_word, boot_bare, read_dmem, run_until
-from test_s3 import CYCLE_CAP, test_bare_boot, test_high_word_not_aliased  # noqa: F401
+from test_s3 import (CYCLE_CAP, ISA_PREFIX, _check_int8_ops,  # noqa: F401
+                     _check_isa_update, OPS_PREFIX_SCALAR,
+                     test_bare_boot, test_high_word_not_aliased)
 
 # 探针的完成协议（见 tb/hex/custom0_vstart.hex）：
 #   lui/addi → a0 = 0x10400；lw a1,0(a0) 取描述符基址；addi a2,a0,12 后
@@ -56,3 +58,16 @@ async def test_custom0_is_nop(dut):
     )
     assert vs[RESULT] == 0 and vs[DONE] == 1
     cocotb.log.info(f"custom-0 与 NOP 孪生均为 {vc} 拍完成，dmem 逐字一致")
+
+
+@cocotb.test()
+async def test_int8_ops_scalar(dut):
+    """s3s：同一套算子断言，实现换成 MUL 循环（同一份 ops_probe.c）。"""
+    await _check_int8_ops(dut, OPS_PREFIX_SCALAR)
+
+
+
+@cocotb.test()
+async def test_isa_extended_decode_scalar(dut):
+    """s3s：同一份汇编映像在纯标量档上也给出同样的 andi/slli/bge 结果。"""
+    await _check_isa_update(dut, ISA_PREFIX)

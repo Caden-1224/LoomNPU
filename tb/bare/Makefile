@@ -26,6 +26,14 @@ OUT     := ../hex/bare_probe
 # 各跑一遍，而报错只是一句不起眼的 "Nothing to be done"。
 OUT_JOB := ../hex/bare_job
 
+# 票 03：同一份 ops_probe.c 链两份算子实现——s3s 用标量 MUL（int8ops_scalar.c），
+# s3 用描述符 job（int8ops_vec.c）。两份映像同一套布局脚本 ops.ld，因此输入/
+# 权重/输出的字索引在两档上完全一样，测试只换前缀。
+OUT_OPS_S3S := ../hex/bare_ops_s3s
+OUT_OPS_S3  := ../hex/bare_ops_s3
+# 票 03 定向验收：票 03 补的 andi/slli/bge 的语义与依赖（纯汇编，无 C 启动）。
+OUT_ISA     := ../hex/bare_isa
+
 # 四份「必须被拒」的夹具。每一份都来自同一套工具链，只换一个变量：
 #   reject_range   —— 坏的链接脚本把 .text.hi 摆到 imem 之外；
 #   reject_div     —— 手写汇编里的 div，不在 s3/s3s 的标量 ISA 内；
@@ -35,13 +43,25 @@ REJECTS := reject_range.elf reject_div.elf reject_compact.elf reject_custom.elf
 
 .PHONY: all check dump clean
 
-all: $(OUT).json $(OUT_JOB).json $(REJECTS)
+all: $(OUT).json $(OUT_JOB).json $(OUT_OPS_S3S).json $(OUT_OPS_S3).json \
+     $(OUT_ISA).json $(REJECTS)
 
 probe.elf: probe.c link.ld
 	$(CC) $(CFLAGS) $(LDLINK) -Wl,-Map=probe.map -o $@ probe.c
 
 job_probe.elf: job_probe.c job.ld
 	$(CC) $(CFLAGS) -T job.ld -Wl,--no-relax -Wl,-Map=job_probe.map -o $@ job_probe.c
+
+ops_scalar.elf: ops_probe.c int8ops_scalar.c int8ops.h ops.ld
+	$(CC) $(CFLAGS) -T ops.ld -Wl,--no-relax -Wl,--build-id=none -Wl,-Map=ops_scalar.map -o $@ \
+	      ops_probe.c int8ops_scalar.c
+
+ops_vec.elf: ops_probe.c int8ops_vec.c int8ops.h ops.ld
+	$(CC) $(CFLAGS) -T ops.ld -Wl,--no-relax -Wl,--build-id=none -Wl,-Map=ops_vec.map -o $@ \
+	      ops_probe.c int8ops_vec.c
+
+isa.elf: isa_probe.S link.ld
+	$(CC) $(CFLAGS) $(LDLINK) -Wl,-Map=isa.map -o $@ isa_probe.S
 
 reject_custom.elf: reject_custom.S link.ld
 	$(CC) $(CFLAGS) $(LDLINK) -o $@ reject_custom.S
@@ -61,6 +81,15 @@ $(OUT).json: probe.elf elf2img.py
 $(OUT_JOB).json: job_probe.elf elf2img.py
 	$(PYTHON) elf2img.py job_probe.elf $(OUT_JOB)
 
+$(OUT_OPS_S3S).json: ops_scalar.elf elf2img.py
+	$(PYTHON) elf2img.py ops_scalar.elf $(OUT_OPS_S3S)
+
+$(OUT_OPS_S3).json: ops_vec.elf elf2img.py
+	$(PYTHON) elf2img.py ops_vec.elf $(OUT_OPS_S3)
+
+$(OUT_ISA).json: isa.elf elf2img.py
+	$(PYTHON) elf2img.py isa.elf $(OUT_ISA)
+
 check: all
 	$(PYTHON) test_loader.py
 
@@ -70,7 +99,15 @@ dump: probe.elf
 dump-job: job_probe.elf
 	$(OBJDUMP) -d -M no-aliases $<
 
+dump-ops: ops_vec.elf
+	$(OBJDUMP) -d -M no-aliases $<
+
 clean:
-	rm -f probe.elf probe.map job_probe.elf job_probe.map $(REJECTS) \
+	rm -f probe.elf probe.map job_probe.elf job_probe.map \
+	      ops_scalar.elf ops_scalar.map ops_vec.elf ops_vec.map $(REJECTS) \
+	      isa.elf isa.map \
 	      $(OUT).imem.hex $(OUT).dmem.hex $(OUT).json \
-	      $(OUT_JOB).imem.hex $(OUT_JOB).dmem.hex $(OUT_JOB).json
+	      $(OUT_JOB).imem.hex $(OUT_JOB).dmem.hex $(OUT_JOB).json \
+	      $(OUT_OPS_S3S).imem.hex $(OUT_OPS_S3S).dmem.hex $(OUT_OPS_S3S).json \
+	      $(OUT_OPS_S3).imem.hex $(OUT_OPS_S3).dmem.hex $(OUT_OPS_S3).json \
+	      $(OUT_ISA).imem.hex $(OUT_ISA).dmem.hex $(OUT_ISA).json

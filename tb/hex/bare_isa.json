@@ -1,0 +1,38 @@
+{
+  "bss": null,
+  "dmem_words": 0,
+  "elf": "isa.elf",
+  "entry": 0,
+  "full_dmem_words": 16384,
+  "full_imem_words": 4096,
+  "imem_words": 4096,
+  "mnemonics": {
+    "addi": 19,
+    "andi": 3,
+    "bge": 4,
+    "jal": 5,
+    "lui": 2,
+    "slli": 3,
+    "sub": 1,
+    "sw": 11
+  },
+  "stack": {
+    "bottom": 129792,
+    "top": 130816
+  },
+  "symbols": {
+    "L_bad_neg": 96,
+    "L_bad_unsigned": 52,
+    "L_eq_done": 76,
+    "L_eq_taken": 72,
+    "L_fwd_done": 132,
+    "L_fwd_taken": 128,
+    "L_neg2_done": 100,
+    "L_neg_done": 56,
+    "__bss_end": 65536,
+    "__bss_start": 65536,
+    "__stack_bottom": 129792,
+    "__stack_top": 130816,
+    "_entry": 0
+  }
+}

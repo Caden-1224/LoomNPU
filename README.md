@@ -8,7 +8,7 @@
 ![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
 ![Simulation](https://img.shields.io/badge/simulation-Verilator%205.028-orange?style=flat-square)
 ![Verification](https://img.shields.io/badge/verification-cocotb%201.9.2-green?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-207%20passed-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-211%20passed-brightgreen?style=flat-square)
 ![Milestone](https://img.shields.io/badge/milestone-M3%20%2B%20tier%202%20complete-success?style=flat-square)
 
 LoomNPU is a compact, cycle-accurate RTL implementation of a RISC-V scalar core and a decoupled vector accelerator. The project is organized as a sequence of independently verifiable milestones:
@@ -51,7 +51,7 @@ The microarchitecture draws on the dispatch/execute separation and queue-based d
 | **s3** | Bare-metal C boot from `core_m3.sv` (16 KiB / 64 KiB, extended scalar ISA) | Complete | 2/2 tests |
 | **s3s** | Bare-metal boot with vectors and job controller stripped | Complete | 3/3 tests |
 
-All eight configurations build and pass independently with no skips. The full regression contains **207 tests** (200 scalar/vector/command-stream tests plus 7 bare-metal tests); the bare-metal image loader additionally runs 42 standalone checks.
+All eight configurations build and pass independently with no skips. The full regression contains **211 tests** (200 scalar/vector/command-stream tests plus 11 bare-metal tests); the bare-metal image loader additionally runs 108 standalone checks.
 
 ## Architecture
 
@@ -217,6 +217,27 @@ Job B's descriptor, inputs, two weight rows, and outputs all sit at word indices
 
 Address, pointer, and count fields inside the vector/job datapath now widen with `DMEM_IDX_W` (see `docs/adr/0005-descriptor-submit-widths.md`), so the same RTL keeps m3's 8-bit baseline while s3 covers all 64 KiB.
 
+### int8 dot and matrix-vector product (tier 3)
+
+`tb/bare/int8ops.h` exposes one entry point: `int8_matvec(x, w, y, k, r)` computes an R-by-K int8 matrix product (`K=1` degenerates to a dot product) with int32 accumulation wrapping on overflow. Each tier links a different implementation of the same API:
+
+- `tb/bare/int8ops_scalar.c` (s3s): scalar `mul` accumulation, row starts aligned to `kpad = (k+3)&~3`;
+- `tb/bare/int8ops_vec.c` (s3): descriptor lives in `.bss`, cleared and filled by C, submitted with `vstart`, then the `done` word is polled; the backend does the arithmetic with `VLE32`, `VMAC`, `VXOR`, and `VRED`.
+
+`tb/bare/ops_probe.c` covers three shapes and the results match a reference implementation element by element:
+
+| Call | Inputs | Expected | Measured |
+| --- | --- | ---: | ---: |
+| `dot(x, w5, K=5)` | `x=[-128,127,-3,2,-1]`, `w5=[1,-1,-2,4,5]` | -246 | -246 |
+| `mv(x, wmv, K=5, R=3)` | three weight rows | `[-246, 114, 134]` | match |
+| `dot(x, w5, K=4)` | first four elements | -241 | -241 |
+
+s3s finishes at **N = 370** cycles, s3 at **N = 384** (cap 4000). All three jobs are far smaller than a full 32 lane-chunk, so the vector tier's per-row fixed cost (one `VLE`, one `VMAC`, one `VRED`, one poll) does not amortize: on this small kernel the vector tier is **slightly slower**. Arithmetic speedups for tier 3 have to be read off the whole-model tickets (05/06), not these three calls.
+
+The layout is pinned by `tb/bare/ops.ld` (word indices): `x` 64..71, `w5` 72..79, `dot_out` 80..82, `wmv` 88..111, `mv_out` 112..116, `dot4_out` 120..122, `app_done` at word 256, `app_pad` 257..258. Putting `app_done` above the old 256-word boundary means any 8-bit truncation turns the poll into a timeout. The loader does not copy these addresses by hand: it derives `dmem` indices from the `.json` symbol table, then checks sentinel words, the 259-word image length, and the instruction-histogram split (s3s has `mul` and no `vstart`, s3 the reverse).
+
+To run this C, `core_m3` gained `andi`, `slli`, and `bge` under the `EXT_ISA` gate (array indexing and address scaling compile to them); m3's default tier keeps its decode and timing. The instruction white-list and the RTL decode are one table seen from two sides — see `docs/adr/0006-instruction-allowlist.md`. Their semantics are pinned separately, by hand-written assembly (`tb/bare/isa_probe.S`) that feeds edge values C will not generate: shift by 0 and 31, `INT32_MIN >= 0`, equal-implies-taken, and forwarded compare values into `bge`. Both tiers run that image and finish at **N = 54** with identical words 256..266.
+
 ### Parameterized-tier dot-product comparison
 
 The same 16-element int32 dot-product kernel runs in m2s and m2 with identical input data and the same result address. Both produce **816** at `dmem[32]`.
@@ -311,7 +332,7 @@ The bare-metal toolchain is separate from the simulator:
 
 ```bash
 make -C tb/bare all     # cross-compile the probe and emit tb/hex/bare_probe.*.hex
-make -C tb/bare check   # 42 loader checks: ELF facts, four reject fixtures, image drift
+make -C tb/bare check   # 108 loader checks: ELF facts, reject fixtures, image drift
 ```
 
 Each configuration uses an isolated `sim_build/<core>` directory, preventing stale Verilator binaries from contaminating cross-configuration comparisons.

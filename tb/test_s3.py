@@ -17,10 +17,14 @@ run_until 逐拍给出（它同时返回 N-1 拍的取样，用来钉死「前�
 再跑 20 拍确认状态稳定、哨兵未被动过。实测 N 记在 DEVNOTES。
 """
 
+import json
+import os
+
 import cocotb
 
 from common import (
     BARE_STACK_BOTTOM,
+    HEX_DIR,
     bare_word,
     boot_bare,
     check_dmem,
@@ -277,3 +281,148 @@ async def test_high_word_not_aliased(dut):
     await run_cycles(dut, CYCLE_CAP)
     check_dmem(dut, {LOW_WORD: LOW_INIT, HIGH_WORD: HIGH_FINAL})
 
+
+
+# ============================================================================
+# 票 03：双档 int8 dot / matvec（tb/bare/ops_probe.c，布局 ops.ld）
+#
+# 一份 C 程序、两份映像：s3s 链 int8ops_scalar.c（MUL 循环），s3 链
+# int8ops_vec.c（六字描述符 + VSTART）。所以两档跑的是同一组断言，只有前缀
+# 不同——判据是「两边都等于宿主整数算出的值」，不是「两边相等」。
+#
+# 契约（两档必须一致）：元素在 dmem 里是符号扩展的 32 位字，不做 packed；
+# 逻辑 K 与物理 kpad 分开，kpad = (K+3) & ~3，行步长是 kpad 而不是 K。
+# 第二个用例（R=3）专门抓「拿逻辑 K 当行步长」：行步长少 3 个字，第二、三行
+# 会读到上一行的补零区，结果会明显错。
+#
+# 字索引全部来自 ops.ld 的地址表（字节地址减 0x10000 再除以 4），且经 ELF 符号
+# 核对——测试不手写地址。
+# ============================================================================
+
+OPS_PREFIX_VEC = "bare_ops_s3"
+OPS_PREFIX_SCALAR = "bare_ops_s3s"
+OPS_CAP = 4000                    # 周期上界：标量档最慢，实测 N 记在 DEVNOTES
+
+OPS_X = [-128, 127, -3, 2, -1]                       # int8 语义的输入
+OPS_W5 = [1, -1, -2, 4, 5]                           # K=5 的权重
+OPS_WMV = [(1, -1, -2, 4, 5), (-1, 0, 3, -2, 1), (0, 1, 0, 0, -7)]
+KPAD = 8                                             # (5+3) & ~3
+
+# 三个预期值在票面里是手算的常数，测试里仍用宿主整数重算一遍：两边对不上
+# 就说明票面的数据或测试的布局理解有一个是错的。
+EXPECT_DOT, EXPECT_MV, EXPECT_DOT4 = -246, [-246, 114, 134], -241
+
+
+def _golden_dot(x, w, k):
+    return sum(x[i] * w[i] for i in range(k))
+
+
+def _ops_symbols(prefix):
+    """从 ELF 符号表取缓冲区地址，换成 dmem 字索引。"""
+    with open(os.path.join(HEX_DIR, prefix + ".json"), encoding="utf-8") as f:
+        meta = json.load(f)
+    return {name: bare_word(addr) for name, addr in meta["symbols"].items()}
+
+
+async def _check_int8_ops(dut, prefix):
+    """载入一份算子映像、预置输入与权重、跑到应用完成，逐条核对。"""
+    sym = _ops_symbols(prefix)
+    golden_dot = _golden_dot(OPS_X, OPS_W5, 5)
+    golden_mv = [_golden_dot(OPS_X, row, 5) for row in OPS_WMV]
+    golden_dot4 = _golden_dot(OPS_X, OPS_W5, 4)
+    assert (golden_dot, golden_mv, golden_dot4) == (EXPECT_DOT, EXPECT_MV, EXPECT_DOT4)
+    assert len(set(golden_mv)) == 3, "三行结果相同就抓不到行步长错误"
+
+    # 种子：只写带符号输入、权重与补零区（镜像里这些字本来就是 0，显式写一遍
+    # 才不会让「程序自带了向量」蒙混过去）。
+    seed = {}
+    for i in range(KPAD):
+        seed[sym["ops_x"] + i] = OPS_X[i] & 0xFFFFFFFF if i < len(OPS_X) else 0
+        seed[sym["ops_w5"] + i] = OPS_W5[i] & 0xFFFFFFFF if i < len(OPS_W5) else 0
+    for r, row in enumerate(OPS_WMV):
+        for i in range(KPAD):
+            seed[sym["ops_wmv"] + r * KPAD + i] = row[i] & 0xFFFFFFFF if i < len(row) else 0
+
+    await boot_bare(dut, prefix=prefix, seed=seed)
+    pre = {w: read_dmem(dut, w) for w in seed}
+
+    def finished():
+        return read_dmem(dut, sym["ops_app_done"]) == 1
+
+    n, before = await run_until(dut, finished, OPS_CAP)
+    assert before is False, f"{prefix}: 第 {n - 1} 拍就已经完成"
+    assert n <= OPS_CAP, f"{prefix}: N={n} 超过上界 {OPS_CAP}"
+    cocotb.log.info(f"{prefix}: int8 ops 完成 N={n}（上界 {OPS_CAP}）")
+
+    # 结果断言的是完整 32 位模式（负数即二补数全宽），不是只看低 8 位。
+    expected = {
+        sym["ops_dot_out"] + 1: golden_dot & 0xFFFFFFFF,     # 0xFFFFFF0A
+        sym["ops_mv_out"] + 1: golden_mv[0] & 0xFFFFFFFF,
+        sym["ops_mv_out"] + 2: golden_mv[1] & 0xFFFFFFFF,    # 114
+        sym["ops_mv_out"] + 3: golden_mv[2] & 0xFFFFFFFF,    # 134
+        sym["ops_dot4_out"] + 1: golden_dot4 & 0xFFFFFFFF,   # 0xFFFFFF0F
+        sym["ops_app_done"]: 1,
+    }
+    check_dmem(dut, expected)
+
+    # 哨兵：结果字两侧各一个，写成 y[r+1] / y[-1] 会留下痕迹。
+    check_dmem(dut, {sym["ops_dot_out"]: 0xA11A0001, sym["ops_dot_out"] + 2: 0xA11A0002,
+                     sym["ops_mv_out"]: 0xA11B0001, sym["ops_mv_out"] + 4: 0xA11B0002,
+                     sym["ops_dot4_out"]: 0xA11C0001, sym["ops_dot4_out"] + 2: 0xA11C0002,
+                     sym["ops_app_pad"]: 0xA11D0001, sym["ops_app_pad"] + 1: 0xA11D0002})
+
+    # 输入与权重一字未改（算子只读调用方的缓冲区，不在 kernel 里重排/复制权重）。
+    changed = [(w, v, read_dmem(dut, w)) for w, v in pre.items() if read_dmem(dut, w) != v]
+    assert not changed, f"{prefix}: 输入/权重被改写（字, 初值, 现值）：{changed}"
+
+    # 完成之后稳定：再跑 20 拍，迟到的硬件写不能改结果或踩哨兵。
+    await run_cycles(dut, 20)
+    check_dmem(dut, expected)
+
+
+@cocotb.test()
+async def test_int8_ops_vector(dut):
+    """s3：点积 / matvec / 无 padding 的点积全部走描述符 job。"""
+    await _check_int8_ops(dut, OPS_PREFIX_VEC)
+
+
+# 票 03 定向验收：为编译器补的三条基础指令（andi / slli / bge）的语义与依赖。
+# 纯汇编映像（`tb/bare/isa_probe.S`），C 编译器不会自己生成这些边角值。
+ISA_PREFIX = "bare_isa"
+ISA_DONE = 266                     # 完成标志写在 dmem 字 266（0x10400 + 40）
+ISA_CAP = 300                      # 几十条指令的程序，实测 N 记在 DEVNOTES
+# 期望值逐条对应 isa_probe.S 的注释；负数按二补数全宽比较。
+ISA_EXPECT = {
+    256: 36,                       # 37 & ~3
+    257: 5,                        # 37 & 7
+    258: 37,                       # 37 << 0
+    259: 0x80000000,               # 37 << 31（只取 instr[24:20]）
+    260: (-48) & 0xFFFFFFFF,       # -3 << 4
+    261: (-48) & 0xFFFFFFFF,       # -48 & -16
+    262: 1,                        # INT32_MIN >= 0 为假 -> 不跳
+    263: 1,                        # 5 >= 5 -> 跳
+    264: 1,                        # -1 >= 1 为假 -> 不跳
+    265: 1,                        # 5 >= (3-2) 前递进分支 -> 跳
+}
+
+
+async def _check_isa_update(dut, prefix):
+    """载入汇编映像、等完成标志，逐字核对边角语义。
+
+    两档跑同一份映像不是省事：EXT_ISA 在 s3s 上同样打开，若门控只改了向量档的
+    译码路径，这里会先炸。
+    """
+    await boot_bare(dut, prefix=prefix)
+    done = lambda: read_dmem(dut, ISA_DONE) == 1
+    n, before = await run_until(dut, done, ISA_CAP)
+    assert before is False, f"{prefix}: 第 {n - 1} 拍就已经置位完成标志"
+    cocotb.log.info(f"{prefix}: ISA 边角用例完成 N={n}（上界 {ISA_CAP}）")
+    check_dmem(dut, ISA_EXPECT)
+    await run_cycles(dut, 20)
+    check_dmem(dut, ISA_EXPECT)     # 完成之后稳定
+
+
+@cocotb.test()
+async def test_isa_extended_decode(dut):
+    """s3：andi / slli / bge 在向量档译码路径上的语义与依赖。"""
+    await _check_isa_update(dut, ISA_PREFIX)

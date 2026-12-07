@@ -155,6 +155,7 @@ module core_top #(
         logic        is_bne;
         logic        is_bltu;     // 无符号比较分支（EXT_ISA）
         logic        is_bgeu;
+        logic        is_bge;      // 有符号比较分支（EXT_ISA）：C 的 int 循环
         logic        is_jal;
         logic        is_jalr;     // 链接 + 间接跳转：目标 = rs1+imm（EXT_ISA）
         logic        alu_use_imm; // ALU 的 B 口选 imm 而不是 rs2_v
@@ -315,8 +316,8 @@ module core_top #(
 
     // ALU 操作码：在 ID 级译出、随 ID/EX 带到 EX 级。把「做什么运算」与
     // 「操作数是谁」分开锁存，EX 级就只剩一个纯组合 ALU。
-    // 0–7 沿用 M0/M1 编码，所以 m3 默认档的 EX 路径逐拍不变；8/9 是 EXT_ISA
-    // 档追加的两条，因此 opcode 字段加宽到 4bit。
+    // 0–7 沿用 M0/M1 编码，所以 m3 默认档的 EX 路径逐拍不变；8/9/10 是
+    // EXT_ISA 档追加的三条，因此 opcode 字段加宽到 4bit。
     localparam logic [3:0] ALU_ADD   = 4'd0;
     localparam logic [3:0] ALU_SUB   = 4'd1;
     localparam logic [3:0] ALU_AND   = 4'd2;
@@ -327,6 +328,9 @@ module core_top #(
     localparam logic [3:0] ALU_JAL   = 4'd7;  // 结果 = 自身 pc + 4（链接值）
     localparam logic [3:0] ALU_MUL   = 4'd8;  // 低 32 位乘积（回绕），RV32M 最小集
     localparam logic [3:0] ALU_AUIPC = 4'd9;  // 结果 = 自身 pc + U-type 立即数
+    // 左移：C 的地址缩放（`w + r*kpad` 之于 32 位元素）与掩码运算都落成
+    // slli/andi，编译器不会替你避开。移位器就是一根 32 位桶形移位器。
+    localparam logic [3:0] ALU_SLL   = 4'd10; // 结果 = rs1 << shamt（EXT_ISA）
 
     // 译码输出（全部在 ID 级组合产生，下一拍随 ID/EX 锁存）。
     logic [31:0] id_imm;
@@ -338,10 +342,15 @@ module core_top #(
     logic        id_is_bne;
     logic        id_is_bltu;
     logic        id_is_bgeu;
+    // 有符号比较分支（EXT_ISA）：C 的 `for (i = 0; i < n; i++)` 在 n 为 int
+    // 时把退出条件落成 bge（含 i>=0 的守卫）。EX 只看锁存的 id_ex，所以比较
+    // 种类必须存成标志，不能到 EX 再重新译码指令字。只补编译器实际用到的
+    // 这一个：同族的 blt 等真有产物再按同一模式（译码 4 行）加。
+    logic        id_is_bge;
     logic        id_is_jal;
     logic        id_is_jalr;
     logic        id_alu_use_imm;
-    logic [3:0]  id_alu_op;   // 0–7 沿用 M0/M1 编码，MUL=8 / AUIPC=9
+    logic [3:0]  id_alu_op;   // 0–7 沿用 M0/M1 编码，MUL=8 / AUIPC=9 / SLL=10
     // 本指令是否真的把 rs1/rs2 当源寄存器用。这组信号只给 hazard 检测用：
     // LUI/JAL 的 [19:15]/[24:20] 字段是 rd 不是 rs，若不加区分就会误停顿。
     logic        id_uses_rs1;
@@ -384,6 +393,7 @@ module core_top #(
         id_is_bne     = 1'b0;
         id_is_bltu    = 1'b0;
         id_is_bgeu    = 1'b0;
+        id_is_bge     = 1'b0;
         id_is_jal     = 1'b0;
         id_is_jalr    = 1'b0;
         id_alu_use_imm = 1'b0;
@@ -394,15 +404,35 @@ module core_top #(
         id_is_vstart  = 1'b0;
 
         case (if_id.instr[6:0])
-            // ADDI（I-type）：rd = rs1 + imm。
+            // ADDI / ANDI / SLLI（I-type）：rd = rs1 op imm。
+            // ADDI 是 m3 默认档的唯一一条；ANDI/SLLI 由 EXT_ISA 档补上，
+            // 因为 C 编译出的掩码（kpad 取整）与地址缩放必然用到它们。
+            // SLLI 的立即数是 shamt[4:0]，不是符号扩展的 12 位立即数。
             7'b0010011: begin
-                if (if_id.instr[14:12] == 3'b000) begin
-                    id_wb_en       = 1'b1;
-                    id_uses_rs1    = 1'b1;
-                    id_alu_use_imm = 1'b1;
-                    id_imm         = id_imm_i;
-                    id_alu_op      = ALU_ADD;
-                end
+                case (if_id.instr[14:12])
+                    3'b000: begin
+                        id_wb_en       = 1'b1;
+                        id_uses_rs1    = 1'b1;
+                        id_alu_use_imm = 1'b1;
+                        id_imm         = id_imm_i;
+                        id_alu_op      = ALU_ADD;
+                    end
+                    3'b111: if (EXT_ISA != 0) begin
+                        id_wb_en       = 1'b1;
+                        id_uses_rs1    = 1'b1;
+                        id_alu_use_imm = 1'b1;
+                        id_imm         = id_imm_i;
+                        id_alu_op      = ALU_AND;
+                    end
+                    3'b001: if (EXT_ISA != 0) begin
+                        id_wb_en       = 1'b1;
+                        id_uses_rs1    = 1'b1;
+                        id_alu_use_imm = 1'b1;
+                        id_imm         = {27'd0, if_id.instr[24:20]};
+                        id_alu_op      = ALU_SLL;
+                    end
+                    default: ;  // 其他 I-type 不在清单：不写回
+                endcase
             end
 
             // R-type：funct7+funct3 共同决定运算。ADD/SUB 的 funct3 相同，
@@ -485,6 +515,9 @@ module core_top #(
                     // 符号分支会在高半区翻符号）。m3 默认档不认，按顺序流。
                     3'b110: if (EXT_ISA != 0) id_is_bltu = 1'b1;
                     3'b111: if (EXT_ISA != 0) id_is_bgeu = 1'b1;
+                    // 有符号比较：C 的 int 循环落成 blt/bge。与无符号那两条
+                    // 共用同一条比较器，只差解释方式。
+                    3'b101: if (EXT_ISA != 0) id_is_bge = 1'b1;
                     default: ;  // 其他分支不在清单：按顺序执行
                 endcase
             end
@@ -742,6 +775,8 @@ module core_top #(
             // int8 dot/matvec 的每 lane 一次乘累加都靠它。
             ALU_MUL:   ex_result = ex_rs1_v * ex_op_b;
             ALU_AUIPC: ex_result = id_ex.pc + id_ex.imm;
+            // 只有低 5 位参与移位（RISC-V 规定），高位来自 shamt 之外的编码位。
+            ALU_SLL:   ex_result = ex_rs1_v << ex_op_b[4:0];
             default: ex_result = 32'd0;
         endcase
     end
@@ -762,7 +797,8 @@ module core_top #(
                        (id_ex.is_beq  && (ex_rs1_v == ex_rs2_v)) ||
                        (id_ex.is_bne  && (ex_rs1_v != ex_rs2_v)) ||
                        (id_ex.is_bltu && ($unsigned(ex_rs1_v) <  $unsigned(ex_rs2_v))) ||
-                       (id_ex.is_bgeu && ($unsigned(ex_rs1_v) >= $unsigned(ex_rs2_v))));
+                       (id_ex.is_bgeu && ($unsigned(ex_rs1_v) >= $unsigned(ex_rs2_v))) ||
+                       (id_ex.is_bge  && ($signed(ex_rs1_v)   >= $signed(ex_rs2_v))));
 
     // ---- MEM 级：dmem 读写 ------------------------------------------------
     // 读是组合的：地址来自 EX/MEM 的 alu_result，字对齐直接取
@@ -1264,6 +1300,7 @@ module core_top #(
                 id_ex.is_bne      <= id_is_bne;
                 id_ex.is_bltu     <= id_is_bltu;
                 id_ex.is_bgeu     <= id_is_bgeu;
+                id_ex.is_bge      <= id_is_bge;
                 id_ex.is_jal      <= id_is_jal;
                 id_ex.is_jalr     <= id_is_jalr;
                 id_ex.alu_use_imm <= id_alu_use_imm;

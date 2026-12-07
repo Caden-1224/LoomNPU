@@ -1044,3 +1044,34 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - 断言写错过一次：以为「应用结果在应用标志之前不该非零」，而 C 的写法本来就是先写 `y[0],y[1]` 再写 `app_done`。正确的顺序判据是 `done=1 → 读结果 → 写 y → 写标志`，改成按「第一个非零 y 的取样里 done 必须已是 1」判。
 - **文件哈希**（md5）：`rtl/core_m3.sv` `9956ab835b596ad559ff7fe52c898fde`、`tb/test_s3.py` `6d92b1bc536fa48a3339289a07504e68`、`tb/bare/elf2img.py` `ec52de729024a8ae4b07c5234bf38fd9`、`tb/bare/job_probe.c` `492df1b8149e3a7aca3ce5dd59bc583e`、`tb/bare/job.ld` `de14c593469427b5bcdd052d6cb22cd5`、`tb/bare/Makefile` `6fde7d4c8b2fc4798a0bddc460d19d82`、`tb/bare/test_loader.py` `6845cd8375762f46f85e57c002346a47`、`tb/hex/bare_job.imem.hex` `1ff9cd7c9d9b84c3e308edb48d96402c`、`tb/hex/bare_job.dmem.hex` `3ae0f5f5a775612407b4ce02cdf303d0`。
 - **文档**：新增 `docs/adr/0005-descriptor-submit-widths.md`；`docs/adr/0004-bare-metal-tiers.md` 的「8 位页内偏移」后果条目改写并更新 s3s 告警数；README / README.zh-CN 增「描述符提交」小节、测试计数 207、装载器 42 项。
+
+## 2026-12-07 · 票 03 双档 int8 dot / matvec（s3 / s3s）
+
+- **里程碑**：`.scratch/s3-bare-metal-stack/issues/03-int8-dot-matvec.md`。一个 API `int8_matvec(x,w,y,k,r)` 两种实现：`tb/bare/int8ops_scalar.c`（标量 `mul`，s3s）、`tb/bare/int8ops_vec.c`（描述符 + `VSTART` + 轮询 `done`，s3）。`tb/bare/ops_probe.c` 用三个调用覆盖 (K=5,R=1) 点积、(K=5,R=3) 矩阵乘、(K=4,R=1) 点积；布局表在 `tb/bare/ops.ld`。
+- **实跑数据**（WSL Ubuntu 22.04；riscv64-linux-gnu-gcc 11.4.0、Verilator 5.028、cocotb 1.9.2、Python 3.10）：
+  - `make CORE=s3s` → **N=370** 拍、`TESTS=4 PASS=4`；`make CORE=s3` → **N=384** 拍、`TESTS=5 PASS=5`（上界 4000）。小内核上向量档略慢于标量档（每行 VLE+VMAC+VRED+轮询的固定开销摊不薄），需与 05/06 的整模型数据分开看。
+  - 期望值：`dot(x,w5,K=5) = -246`（`x=[-128,127,-3,2,-1]`、`w5=[1,-1,-2,4,5]`）；`mv(x,wmv,K=5,R=3) = [-246,114,134]`；`dot(x,w5,K=4) = -241`。三个结果与宿主参考实现在测试里先自洽校验，再与 dmem 逐元素比对。
+  - 定向验收：手写汇编 `tb/bare/isa_probe.S`（两档同一映像）跑 **N=54** 拍，dmem 字 256..266 逐字相同：`andi` 负数立即数（`37 & ~3 = 36`、`37 & 7 = 5`）、`slli` 移位 0 / 31（`37 << 31 = 0x80000000`）、RAW 连发（`slli -3<<4 = -48` 后接 `andi -48 & -16 = -48`）、`bge` 的 `INT32_MIN >= 0` 为假、相等即跳、`-1 >= 1` 为假、以及 `sub` 结果前递进 `bge` 比较取跳。
+  - 全扫 8 档：**m0 15 / m1a 22 / m1b 26 / m2 46 / m2s 35 / m3 56 / s3 6 / s3s 5 = 211**，FAIL=0、SKIP=0；m3 仿真时间 **18380.06 ns**（补指令后逐位不变）。
+  - 变异检验：把 `ex_taken` 里的 `$signed` 改成 `$unsigned`，`dmem[262]` 由 `1` 变 `0`，`test_isa_extended_decode` 失败（证明边角夹具会咬）；恢复后转绿。
+  - `make -C tb/bare check` → **108** 项装载器用例全 PASS（02 的 42 + ops 双档 29×2 + isa 8 项）。新增判据：符号地址=布局表、缓冲区不重叠、输入/权重镜像全 0、八个哨兵原位且互不相同、dmem 259 字、imem 4096 字、`s3s` 有 `mul` 无 `vstart`／`s3` 反之、`desc` 落在 `.bss`、两份 hex 与重编逐字一致。
+  - Verilator `--lint-only -Wall -Wno-DECLFILENAME`：m3 **4** 条（UNDRIVEN imem、`desc_k[31:10]`、`desc_done`、`id_vec_addr` 高位）、s3 **4** 条、s3s **57** 条（剥掉向量/job 后的 UNUSEDSIGNAL）。
+- **映像位形**（`tb/bare/ops.ld`，字索引）：`x` 64..71（8 字）、`w5` 72..79（8 字）、`dot_out` 80..82、`wmv` 88..111（3 行 × kpad=8）、`mv_out` 112..116、`dot4_out` 120..122、`app_done` 字 256（`0x10400`）、`app_pad` 257..258；`.bss (NOLOAD)`；dmem 镜像 **259** 字、imem 整块 **4096** 字，两档 dmem 镜像逐字节相同（md5 `0b4535f7…`）。
+  - 指令直方图（scalar）：add×5 / addi×30 / **andi×1** / auipc×3 / **bge×2** / bgeu×1 / bltu×1 / bne×2 / jal×3 / jalr×4 / lui×10 / lw×2 / mul×1 / **slli×3** / sw×6；（vec）：addi×26 / andi×1 / auipc×3 / bgeu×1 / bltu×1 / bne×1 / jal×2 / jalr×4 / lui×11 / lw×1 / sw×11 / **vstart×1**。
+  - 关键反汇编（vec）：`a4 = a6+1036`（desc=`0x1040C`）、`sw zero,20(a5)`（先清 done）、五个字段 `sw` 到 `0/4/8/12/16`、`addi a0,a6,1036` 后 `.word 0x0005400b`、`lw a5,20(a4)` + `bne` 轮询。
+- **实现方法**：
+  - RTL：`rtl/core_m3.sv` 在 `EXT_ISA != 0` 门控下补 `andi`（OP-IMM funct3 111）、`slli`（funct3 001，移位量 `instr[24:20]`，新增 `ALU_SLL=4'd10`）、`bge`（分支 funct3 101，新增 `id_is_bge`/`id_ex.is_bge`，`ex_taken` 用 `$signed` 比较）。`blt` 曾实现后主动删除（无产物使用 = 未验证译码）。
+  - 白名单：`tb/bare/elf2img.py` 的 `ALLOWED` 只加这三条，注释写明「白名单 = RTL 译码 = 产物里真会出现的指令」。
+  - 内核：`int8ops_scalar.c` 用 `kpad=(k+3)&~3` 做行步长、`uint32_t` 累加避开 C 有符号溢出 UB；`int8ops_vec.c` 用 `register uint32_t base __asm__("a0")` + `.word 0x0005400B` 发 `VSTART`，`static volatile uint32_t desc[6]` 放 `.bss`，每次调用先清 `done`。
+  - 布局：`ops.ld` 用 ASSERT 钉死八个地址、`.text <= 0x400`、`__bss_end <= __stack_bottom`；`ops_probe.c` 的哨兵是声明初值（不是仿真预置），所以 dmem 镜像本身就带证据。
+  - 汇编夹具：`tb/bare/isa_probe.S` 用 `.text.start` 直接跑（无 C 启动），结果写 dmem 字 256..265、完成标志字 266；`t0 = 0x10400` 用 `li`。`tb/bare/Makefile` 增 `isa.elf` / `$(OUT_ISA).json` 规则；`tb/test_s3.py` 增 `_check_isa_update` 与 `test_isa_extended_decode`，`tb/test_s3s.py` 导入复用成 `test_isa_extended_decode_scalar`（EXT_ISA 在两档都打开，同一映像同一期望值）。
+  - 仿真：`tb/test_s3.py` 的 `_check_int8_ops(dut, prefix)` 从 `.json` 符号表算 dmem 索引（不手抄），seed 全部 kpad 字（含补零区），`run_until` 等 `app_done`，再比对结果/哨兵/输入未被改写，跑完 20 拍复查一次；`tb/test_s3s.py` 只换 prefix 导入复用。
+- **踩坑与修复**：
+  - 编译器真实用到了 `andi`/`slli`/`bge`，而被映像审计拦下（`REJECT ops_scalar.elf / 助记符 'andi' 不在白名单`）。定案不是放宽审计，而是按产物补 RTL 译码三条 + 白名单三条（ADR-0006）。
+  - `make check` 里 `meta["bss"]` 是 dict（`{"start","end","section"}`）不是元组，`meta["bss"][0]` 抛 `KeyError: 0`；改用 `bss.get("start")`。
+  - 变异实验的边界：删掉 `desc[5] = 0u;`（不清 done）测试**仍然通过**。逐拍追踪 `dmem[264]/[260]/[256]` 得 `[(0,…), (61, 0x10120), (123, done=1), (146, 0x10160), (326, 0x10120), (381, app=1)]`：job 2 的轮询确实立刻返回了，但 job 3 的描述符要到 326 拍才写入——中间被「标量 SW 与向量在途访存双向 barrier」串行化。即「不写 done=0」在 s3 上被 barrier 意外掩盖；真机没有这层 barrier 就是真 bug，所以内核保留清 0，并把这条记为「未被变异抓到」的已知现象。
+  - 自审补 `ponytail:` 标记三处：`int8ops_vec.c` 的忙等无超时、`int8ops_scalar.c` 不检查参数、`isa_probe.S` 地址硬编码（注释改动，重建后 hex 逐字不变，`make check` 的防漂移用例验证了这点）。
+  - `addi t7, zero, 5` 汇编报 `illegal operands`：RISC-V 没有 `t7` 寄存器（`t0`–`t6` 就到头），改用 `s8`。
+  - `tb/Makefile` 里 `MODULE = test_$(CORE)` 是强制的，临时 `MODULE=test_dbg` 不生效；调试用例只能临时并入 `test_s3.py`（用 `TESTCASE=` 选跑），用完还原。
+- **文件哈希**（md5）：`rtl/core_m3.sv` `020d48e0ddd9f2abd80d3b13697a2796`、`tb/test_s3.py` `b8d72c14e44a4bb4292bfda0bac4ff17`、`tb/test_s3s.py` `aaaa351be2466d0cb2ff1ca3e1c0b616`、`tb/bare/isa_probe.S` `95878b543397266761dbbc63e98b21aa`、`tb/hex/bare_isa.imem.hex` `d1fc0fc61d957f75ebef3f3d9da411c1`、`tb/bare/elf2img.py` `f8097bdcffe8659149a41faa979f6396`、`tb/bare/int8ops.h` `a5e9fb49109d899bdc678efb88c6a005`、`tb/bare/int8ops_scalar.c` `99e5293b8bc407ad2b494c143672d829`、`tb/bare/int8ops_vec.c` `a7a1a2bb13d09e9029c2be68ce33e02d`、`tb/bare/ops_probe.c` `d9baa6cb616f49731e5d3d49865f7f7a`、`tb/bare/ops.ld` `bf5cfdbc30805cca843aaaa17a241caa`、`tb/bare/Makefile` `b1fcb3d9a20a86f48046cf31110bc1ed`、`tb/bare/test_loader.py` `984832e5e4853996bf5736c9320029cb`、`tb/hex/bare_ops_s3.imem.hex` `7e28c625bb13ef410844456d2a6cc159`、`tb/hex/bare_ops_s3s.imem.hex` `39c55daa84f9ad9413bf00b579b2f089`、`tb/hex/bare_ops_s3.dmem.hex` = `tb/hex/bare_ops_s3s.dmem.hex` `0b4535f72950d7579d31b67645905546`。
+- **文档**：新增 `docs/adr/0006-instruction-allowlist.md`（白名单/译码/产物三者同源，含「删 blt」的决定）；README / README.zh-CN 增「int8 dot and matvec / int8 点积与矩阵乘」小节、回归计数 211、装载器 108 项；ADR-0006 的 Measured evidence 补入汇编边角夹具与 `$signed`→`$unsigned` 变异；`GLOSSARY.md` 增 int8 ops、kpad、指令白名单三条。

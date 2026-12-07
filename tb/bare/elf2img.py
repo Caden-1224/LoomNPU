@@ -38,12 +38,18 @@ STACK_RESERVE = 0x400                              # 栈位于 dmem 最高的 0x
 # 每一项都能在 probe.c 的最终反汇编里指到具体地址，没有「以后可能用」的预留。
 ALLOWED = {
     "addi", "add", "sub", "and", "or", "xor", "slt",   # 整数运算
+    "andi", "slli",                                    # 标量 C 的掩码与地址缩放
     "lui", "auipc",                                    # 立即数装入
     "lw", "sw",                                        # 访存
-    "beq", "bne", "bltu", "bgeu",                       # 分支
+    "beq", "bne", "bltu", "bgeu", "bge",                # 分支（有/无符号比较）
     "jal", "jalr",                                     # 调用/返回/循环
     "mul",                                              # RV32M 最小充分集
 }
+
+# 白名单 = RTL 译码 = 产物里真实会出现的指令。它是「受审的 ISA」，不是
+# 「RV32I 全集」：ANDI/SLLI/BGE 是票 03 编译 int8 算子时编译器实际用到的
+# （掩码、地址缩放、int 循环），随 core_m3 的 EXT_ISA 一并实现。后续票若
+# 再拒某条指令，按同一模式补「译码 4 行 + 白名单 1 项」，而不是放宽检查。
 
 # VSTART 是自定义指令，GNU 汇编没有助记符，所以软件只能写 `.word 编码`；
 # objdump 对它吐 `<unknown>`，白名单查不到。放行的办法是比对「精确字模式」：

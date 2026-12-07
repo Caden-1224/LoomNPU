@@ -66,10 +66,34 @@
 // 惩罚（目标指令比理想顺序流晚 2 拍进 EX）。这是刻意简化：EX 决议组合路径
 // 短、逻辑直白。升级路径是 ID 级提前决议或分支预测，M2 不做。
 // ============================================================================
-module core_top (
+// 三档共用同一份 RTL，差异全部落在 elaboration 参数上（不在运行时开关）：
+//   m3  ：默认值。256 字双存储、不含 AUIPC/JALR/MUL/无符号分支，与 M3 票的
+//         历史 ISA 与周期数逐拍一致。
+//   s3  ：IMEM_IDX_W=12、DMEM_IDX_W=14（16 KiB / 64 KiB 哈佛布局）、EXT_ISA=1。
+//   s3s ：同 s3，但 VECTOR_EN=0 —— 向量后端与命令流在 elaboration 期被
+//         generate 剥离，标量前端/存储布局/MUL 保持与 s3 完全相同。
+// 指令存储索引宽度是「越过旧核 256 字边界」的关键：宽度决定截断是否存在，
+// 不是靠软件小心不越界。
+module core_top #(
+    parameter int   IMEM_IDX_W = 8,       // 指令字数 2**8 = 256（m3 历史布局）
+    parameter int   DMEM_IDX_W = 8,       // 数据字数 2**8 = 256（m3 历史布局）
+    parameter int   VECTOR_EN  = 1,       // s3s 在 elaboration 期剥掉向量后端
+    parameter int   EXT_ISA    = 0        // AUIPC / JALR / MUL / BLTU / BGEU
+) (
     input  logic clk,
     input  logic rst
 );
+
+    // 向量/job 的字地址字段仍是 8bit（票 02 统一加宽），而 s3 的 dmem 索引是
+    // 14bit。这里显式零扩展，避免「窄索引」在 s3 里被当成位宽错误告警；
+    // ponytail: 票 02 把向量字段加宽后本函数退化成恒等映射，可以直接删掉。
+    // 最低档（m3）DMEM_IDX_W 正好 8，低位赋值不会截断。
+    function automatic logic [DMEM_IDX_W-1:0] vec_word_addr(input logic [7:0] w);
+        logic [DMEM_IDX_W-1:0] x;
+        x = '0;
+        x[7:0] = w;
+        return x;
+    endfunction
 
     // ---- 架构状态（与 M0 同名同宽，测试缝不变）----------------------------
     // 32×32bit 寄存器堆。x0 不设特殊存储：复位清零后，所有写回都带
@@ -83,12 +107,14 @@ module core_top (
     // 写入口只有一条：ROB 队头退休（retire）时写回（02 票起）；复位清零。
     logic [127:0] vregs [0:7];
 
-    // 指令 ROM：256 字，字寻址。pc 是字节地址，所以用 pc[9:2] 取字索引
-    // （低 2 位是字节内偏移，只支持字对齐，直接忽略）。
-    logic [31:0] imem [0:255];
+    // 指令 ROM：2**IMEM_IDX_W 字，字寻址。pc 是字节地址，所以用
+    // pc[IMEM_IDX_W+1:2] 取字索引（低 2 位是字节内偏移，只支持字对齐）。
+    // 索引宽度 = 存储容量：宽度不足时高位被丢掉、地址回绕到低处（旧核
+    // 256 字的截断行为），本票就是要让这个回绕不可能发生。
+    logic [31:0] imem [0:(1 << IMEM_IDX_W) - 1];
 
-    // 数据 RAM：256 字，字寻址；LW/SW 读写它，与 imem 完全独立。
-    logic [31:0] dmem [0:255];
+    // 数据 RAM：2**DMEM_IDX_W 字，字寻址；LW/SW 读写它，与 imem 完全独立。
+    logic [31:0] dmem [0:(1 << DMEM_IDX_W) - 1];
 
     // 程序计数器：字节地址，含义与 M0 观测一致——它是 IF 级本拍取指的地址。
     logic [31:0] pc;
@@ -129,9 +155,12 @@ module core_top (
         logic        mem_write;   // SW
         logic        is_beq;
         logic        is_bne;
+        logic        is_bltu;     // 无符号比较分支（EXT_ISA）
+        logic        is_bgeu;
         logic        is_jal;
+        logic        is_jalr;     // 链接 + 间接跳转：目标 = rs1+imm（EXT_ISA）
         logic        alu_use_imm; // ALU 的 B 口选 imm 而不是 rs2_v
-        logic [2:0]  alu_op;
+        logic [3:0]  alu_op;      // 0–7 沿用 M0/M1 编码，MUL/AUIPC 追加为 8/9
     } id_ex_t;
 
     // EX/MEM：EX 算出的 ALU 结果（或访存地址）+ 待写入 dmem 的 store data。
@@ -269,14 +298,11 @@ module core_top (
     logic [7:0]  desc_fetch_word;
     logic [31:0] desc_fetch_data;
 
-    assign desc_fetch_word = desc_word + {5'd0, fcnt};
-    assign desc_fetch_data = dmem[desc_fetch_word];
-
     // ---- IF 级：取指 + PC 更新 --------------------------------------------
     // 指令 ROM 组合读：本拍 pc 指向哪条，if_instr 就是哪条。pc 的更新
     // （+4 / 保持 / 跳转目标）统一放在时序块的末尾按优先级决定。
     logic [31:0] if_instr;
-    assign if_instr = imem[pc[9:2]];
+    assign if_instr = imem[pc[IMEM_IDX_W+1:2]];
 
     // ---- ID 级：译码 ------------------------------------------------------
 
@@ -292,14 +318,18 @@ module core_top (
 
     // ALU 操作码：在 ID 级译出、随 ID/EX 带到 EX 级。把「做什么运算」与
     // 「操作数是谁」分开锁存，EX 级就只剩一个纯组合 ALU。
-    localparam logic [2:0] ALU_ADD = 3'd0;
-    localparam logic [2:0] ALU_SUB = 3'd1;
-    localparam logic [2:0] ALU_AND = 3'd2;
-    localparam logic [2:0] ALU_OR  = 3'd3;
-    localparam logic [2:0] ALU_XOR = 3'd4;
-    localparam logic [2:0] ALU_SLT = 3'd5;
-    localparam logic [2:0] ALU_LUI = 3'd6;  // 结果 = 立即数
-    localparam logic [2:0] ALU_JAL = 3'd7;  // 结果 = 自身 pc + 4（链接值）
+    // 0–7 沿用 M0/M1 编码，所以 m3 默认档的 EX 路径逐拍不变；8/9 是 EXT_ISA
+    // 档追加的两条，因此 opcode 字段加宽到 4bit。
+    localparam logic [3:0] ALU_ADD   = 4'd0;
+    localparam logic [3:0] ALU_SUB   = 4'd1;
+    localparam logic [3:0] ALU_AND   = 4'd2;
+    localparam logic [3:0] ALU_OR    = 4'd3;
+    localparam logic [3:0] ALU_XOR   = 4'd4;
+    localparam logic [3:0] ALU_SLT   = 4'd5;
+    localparam logic [3:0] ALU_LUI   = 4'd6;  // 结果 = 立即数
+    localparam logic [3:0] ALU_JAL   = 4'd7;  // 结果 = 自身 pc + 4（链接值）
+    localparam logic [3:0] ALU_MUL   = 4'd8;  // 低 32 位乘积（回绕），RV32M 最小集
+    localparam logic [3:0] ALU_AUIPC = 4'd9;  // 结果 = 自身 pc + U-type 立即数
 
     // 译码输出（全部在 ID 级组合产生，下一拍随 ID/EX 锁存）。
     logic [31:0] id_imm;
@@ -309,9 +339,12 @@ module core_top (
     logic        id_mem_write;
     logic        id_is_beq;
     logic        id_is_bne;
+    logic        id_is_bltu;
+    logic        id_is_bgeu;
     logic        id_is_jal;
+    logic        id_is_jalr;
     logic        id_alu_use_imm;
-    logic [2:0]  id_alu_op;
+    logic [3:0]  id_alu_op;   // 0–7 沿用 M0/M1 编码，MUL=8 / AUIPC=9
     // 本指令是否真的把 rs1/rs2 当源寄存器用。这组信号只给 hazard 检测用：
     // LUI/JAL 的 [19:15]/[24:20] 字段是 rd 不是 rs，若不加区分就会误停顿。
     logic        id_uses_rs1;
@@ -352,7 +385,10 @@ module core_top (
         id_mem_write  = 1'b0;
         id_is_beq     = 1'b0;
         id_is_bne     = 1'b0;
+        id_is_bltu    = 1'b0;
+        id_is_bgeu    = 1'b0;
         id_is_jal     = 1'b0;
+        id_is_jalr    = 1'b0;
         id_alu_use_imm = 1'b0;
         id_alu_op     = ALU_ADD;
         id_uses_rs1   = 1'b0;
@@ -385,6 +421,13 @@ module core_top (
                     {7'b0000000, 3'b110}: id_alu_op = ALU_OR;
                     {7'b0000000, 3'b100}: id_alu_op = ALU_XOR;
                     {7'b0000000, 3'b010}: id_alu_op = ALU_SLT;
+                    // RV32M 只取 MUL（int8 dot/matvec 的最小充分集）：乘积
+                    // 低 32 位与有无符号解释无关，所以不需要 $signed，也
+                    // 不需要 MULH/DIV/REM。m3 默认档不认这条编码，退回不写回。
+                    {7'b0000001, 3'b000}: begin
+                        if (EXT_ISA != 0) id_alu_op = ALU_MUL;
+                        else         id_wb_en  = 1'b0;
+                    end
                     // 未支持的 funct 组合：不写回（与 M0 一致）。
                     default: id_wb_en = 1'b0;
                 endcase
@@ -395,6 +438,17 @@ module core_top (
                 id_wb_en  = 1'b1;
                 id_alu_op = ALU_LUI;
                 id_imm    = {if_id.instr[31:12], 12'b0};
+            end
+
+            // AUIPC：rd = pc + (imm[31:12] << 12)。与 LUI 共用 U-type 立即数
+            // 拼接，只是基准换成自身 pc。C 的「取符号地址」和 call 序列的
+            // 前半段（auipc ra, 0）都靠它。
+            7'b0010111: begin
+                if (EXT_ISA != 0) begin
+                    id_wb_en  = 1'b1;
+                    id_alu_op = ALU_AUIPC;
+                    id_imm    = {if_id.instr[31:12], 12'b0};
+                end
             end
 
             // LW：地址 = rs1 + imm，数据在 MEM 级从 dmem 读出。
@@ -429,6 +483,11 @@ module core_top (
                 case (if_id.instr[14:12])
                     3'b000: id_is_beq = 1'b1;
                     3'b001: id_is_bne = 1'b1;
+                    // 无符号比较：C 的 `for (i = a; i < b; i += 4)` 在地址
+                    // 比较上就落成 bltu/bgeu（地址是「无符号小整数」，用有
+                    // 符号分支会在高半区翻符号）。m3 默认档不认，按顺序流。
+                    3'b110: if (EXT_ISA != 0) id_is_bltu = 1'b1;
+                    3'b111: if (EXT_ISA != 0) id_is_bgeu = 1'b1;
                     default: ;  // 其他分支不在清单：按顺序执行
                 endcase
             end
@@ -439,6 +498,20 @@ module core_top (
                 id_is_jal = 1'b1;
                 id_imm    = id_imm_j;
                 id_alu_op = ALU_JAL;
+            end
+
+            // JALR：链接值同样是 pc+4（走 ALU_JAL 的写回路径），但目标不是
+            // pc 相对——是 rs1 + imm 再清最低位。C 的返回（ret → jalr x0,0(ra)）
+            // 与间接调用都只用这一条，所以它是 EXT_ISA 档的必要缺口，不是补充。
+            7'b1100111: begin
+                if ((EXT_ISA != 0) && (if_id.instr[14:12] == 3'b000)) begin
+                    id_wb_en       = 1'b1;
+                    id_is_jalr     = 1'b1;
+                    id_uses_rs1    = 1'b1;
+                    id_alu_use_imm = 1'b1;
+                    id_imm         = id_imm_i;
+                    id_alu_op      = ALU_JAL;
+                end
             end
 
             // custom-0（7'b0001011）：M2 自定义向量扩展 + M3 命令流启动。
@@ -454,14 +527,16 @@ module core_top (
             // 进队列、不写 regs，不能混进 id_is_vec。
             // valid 门是必须的：复位释放前 IF/ID 里可能残留指令字。
             7'b0001011: begin
-                if (if_id.valid && (id_vec_op == OP_VLE ||
+                if ((VECTOR_EN != 0) && if_id.valid &&
+                    (id_vec_op == OP_VLE ||
                                     id_vec_op == OP_VSE ||
                                     id_vec_op == OP_VMAC ||
                                     id_vec_op == OP_VXOR)) begin
                     id_is_vec   = 1'b1;
                     id_uses_rs1 = (id_vec_op == OP_VLE) ||
                                   (id_vec_op == OP_VSE);
-                end else if (if_id.valid && (id_vec_op == OP_VSTART)) begin
+                end else if ((VECTOR_EN != 0) && if_id.valid &&
+                             (id_vec_op == OP_VSTART)) begin
                     id_is_vstart = 1'b1;
                     id_uses_rs1  = 1'b1;
                 end
@@ -568,9 +643,149 @@ module core_top (
     // 任何一条不满足就停 ID——与 load-use 同一套停顿机制：冻结 pc 与 IF/ID、
     // ID/EX 注 bubble。教学要点：ID 停顿冻结整个前端，排在后面的标量指令
     // 也过不去；解耦重叠只发生在向量成功发射之后（队列替它占住位置）。
+    // 耦合线：标量侧读、向量侧写。VECTOR_EN=0 时 g_novec 把它们常量拉平，
+    // 标量前端就完全看不见向量后端（与 m2s 同一套做法）。
     logic vec_sb_hit, vec_budget_full, vec_addr_hazard;
     logic id_vec_stall, id_vstart_stall, id_stall, vec_issue, vstart_issue;
     logic [3:0] vec_inflight;
+    logic id_vec_is_mem;
+    logic id_mem_barrier;
+    logic [2:0] pending_vec_mem, pending_vec_mem_next;
+    // 这三条组合结果同时被 g_vec（组合）与 g_vec_seq（时序）读，声明必须留在
+    // 模块级：generate 块内声明的信号对兄弟块不可见。
+    logic        rob_retire;   // ROB 队头 done：退休沿
+    logic        be_start;     // IDLE 且队头可启动：本拍组合执行 lane 0
+    logic        fsm_push;     // 命令流本拍想压一条指令进队列
+
+    // 向量→dmem 的耦合写口。原先 VSE 逐 lane 写 / VRED 完成沿写 / job done
+    // 写是同一个 always_ff 里三段顺序 if，靠「后写覆盖先写」定语义；合成
+    // 成一个写口时必须把这层顺序显式编码成优先级，否则 done 写会被丢。
+    logic        vec_dmem_we;
+    logic [7:0]  vec_dmem_waddr;   // ponytail: 8bit 与队列字段同宽，票 02 加宽
+    logic [31:0] vec_dmem_wdata;
+    logic        vec_done_we, vec_vred_we, vec_vse_we;
+
+    // ID 停顿总门：load-use 与三条向量耦合线合流。这条 assign 必须在
+    // generate 之外——它把标量 hazard 与（可能被剥掉的）向量停顿拼在一起，
+    // 是标量前端唯一需要知道向量后端存在的地方。
+    assign id_stall = id_load_use || id_vec_stall || id_vstart_stall ||
+                      id_mem_barrier;
+
+    // ---- EX 级：forwarding 选路 + ALU + 分支 / JAL 决议 + 访存地址计算 ----
+    // M2（继承 M1b）的两条 forwarding 路径都在 EX 入口：ALU、分支比较、访存地址与 store data
+    // 统一用选路后的 ex_rs1_v / ex_rs2_v，一条路径覆盖所有消费者。
+    //   EX/MEM → EX：生产者刚在 EX 算完，结果在 ex_mem.alu_result；
+    //   MEM/WB → EX：生产者在 WB，LW 的数据已在 mem_wb.wb_data（MEM 级选好的）。
+    // newest-first：EX/MEM 比 MEM/WB 年轻。同一条 rd 两段都命中时（连续两条
+    // 指令写同一寄存器）必须取 EX/MEM，否则拿到的是上一版旧值。
+    //
+    // 为什么没有第三条 WB→EX：WB 的写回沿就是本拍的时钟沿，写回后寄存器堆
+    // 已是新值；比 WB 更年轻的消费者在 ID 组合读就能拿到，距离 3 的情形由
+    // MEM/WB→ID 旁路处理。EX/MEM 里的 LW 只有地址、没有数据，但 load-use
+    // 检测保证消费者不会在 LW 位于 EX/MEM 时进 EX，所以这里不必排除 LW。
+    //
+    // ponytail: 不设 WB→EX 第三种 forwarding。WB 写回沿与 EX 同拍，值已进
+    // 寄存器堆；距离 3 的可见性由 ID 旁路显式补上。天花板是依赖 ID 读的
+    // 同沿语义；升级路径：若允许寄存器堆写穿透或把操作数读挪到 EX，可删
+    // ID 旁路，届时也不需要 WB→EX。
+    //
+    // 分支仍在 EX 决议（见文件头的 ponytail）：forwarding 只保证参与比较的
+    // 操作数已是最新值，决议时机与 2 拍冲刷惩罚都不变。
+    logic [31:0] ex_rs1_v, ex_rs2_v;
+    logic [31:0] ex_op_b, ex_result, ex_target;
+    // 乘法不额外起线：直接乘给 ex_result，32 位截断就是 RISC-V 要求的低 32 位，
+    // 位模式与有无符号解释无关，所以不需要 $signed。单独起一根 ex_mul_prod
+    // 让 Verilator 报 UNOPTFLAT——ex_op_b 在同一组 always_comb 里被算出来，
+    // 乘法结果再回喂就是组合环。
+    logic        ex_taken;
+    logic        ex_fwd_rs1_exmem, ex_fwd_rs1_memwb;
+    logic        ex_fwd_rs2_exmem, ex_fwd_rs2_memwb;
+
+    // uses 门和 hazard 检测同口径：LUI/JAL 的伪源字段不参与选路。
+    assign ex_fwd_rs1_exmem = id_ex.uses_rs1 &&
+                              wb_hit(ex_mem.valid, ex_mem.wb_en, ex_mem.rd, id_ex.rs1);
+    assign ex_fwd_rs1_memwb = id_ex.uses_rs1 &&
+                              wb_hit(mem_wb.valid, mem_wb.wb_en, mem_wb.rd, id_ex.rs1);
+    assign ex_fwd_rs2_exmem = id_ex.uses_rs2 &&
+                              wb_hit(ex_mem.valid, ex_mem.wb_en, ex_mem.rd, id_ex.rs2);
+    assign ex_fwd_rs2_memwb = id_ex.uses_rs2 &&
+                              wb_hit(mem_wb.valid, mem_wb.wb_en, mem_wb.rd, id_ex.rs2);
+
+    always_comb begin
+        // 每口独立的 newest-first 三选一 mux；两条路径都未命中时直通 ID
+        // 锁存值。
+        if (ex_fwd_rs1_exmem)
+            ex_rs1_v = ex_mem.alu_result;
+        else if (ex_fwd_rs1_memwb)
+            ex_rs1_v = mem_wb.wb_data;
+        else
+            ex_rs1_v = id_ex.rs1_v;
+
+        if (ex_fwd_rs2_exmem)
+            ex_rs2_v = ex_mem.alu_result;
+        else if (ex_fwd_rs2_memwb)
+            ex_rs2_v = mem_wb.wb_data;
+        else
+            ex_rs2_v = id_ex.rs2_v;
+    end
+
+    always_comb begin
+        ex_op_b = id_ex.alu_use_imm ? id_ex.imm : ex_rs2_v;
+        case (id_ex.alu_op)
+            ALU_ADD: ex_result = ex_rs1_v + ex_op_b;
+            ALU_SUB: ex_result = ex_rs1_v - ex_op_b;
+            ALU_AND: ex_result = ex_rs1_v & ex_op_b;
+            ALU_OR:  ex_result = ex_rs1_v | ex_op_b;
+            ALU_XOR: ex_result = ex_rs1_v ^ ex_op_b;
+            // SLT 必须按有符号比较（与 M0 相同）：-1 < 1 为真。
+            ALU_SLT: ex_result = ($signed(ex_rs1_v) < $signed(ex_op_b)) ? 32'd1 : 32'd0;
+            ALU_LUI: ex_result = id_ex.imm;
+            ALU_JAL: ex_result = id_ex.pc + 32'd4;
+            // MUL 的组合路径就是这一个乘法器，单周期出结果，不插拍：
+            // int8 dot/matvec 的每 lane 一次乘累加都靠它。
+            ALU_MUL:   ex_result = ex_rs1_v * ex_op_b;
+            ALU_AUIPC: ex_result = id_ex.pc + id_ex.imm;
+            default: ex_result = 32'd0;
+        endcase
+    end
+
+    // 分支目标 = 分支指令自身 pc + imm_b（不是 pc+4+imm），与 M0 语义一致。
+    // JALR 是唯一的例外：目标是寄存器相对（rs1+imm），且 RISC-V 规定结果
+    // 最低位清 0（指令必须半字对齐）。清位是 ISA 语义，不是简化。
+    assign ex_target = id_ex.is_jalr
+                     ? ((ex_rs1_v + id_ex.imm) & 32'hffff_fffe)
+                     : (id_ex.pc + id_ex.imm);
+
+    // taken = JAL/JALR 无条件，或四个条件分支比较成立。比较用的是 forwarding
+    // 后的操作数：「先 forwarding、再比较」，分支操作数依赖前一条指令时 taken
+    // 判定不会用旧值。BLTU/BGEU 必须按无符号比较——地址是高半区的无符号数，
+    // 按有符号比会在 0x8000_0000 处翻符号。
+    assign ex_taken = id_ex.valid &&
+                      (id_ex.is_jal || id_ex.is_jalr ||
+                       (id_ex.is_beq  && (ex_rs1_v == ex_rs2_v)) ||
+                       (id_ex.is_bne  && (ex_rs1_v != ex_rs2_v)) ||
+                       (id_ex.is_bltu && ($unsigned(ex_rs1_v) <  $unsigned(ex_rs2_v))) ||
+                       (id_ex.is_bgeu && ($unsigned(ex_rs1_v) >= $unsigned(ex_rs2_v))));
+
+    // ---- MEM 级：dmem 读写 ------------------------------------------------
+    // 读是组合的：地址来自 EX/MEM 的 alu_result，字对齐直接取
+    // [DMEM_IDX_W+1:2]（低 2 位是字节内偏移，只支持字对齐）。
+    // 写是时序的：SW 在 MEM 级的时钟沿写 dmem。
+    logic [31:0] mem_rdata, mem_wb_data;
+    assign mem_rdata   = dmem[ex_mem.alu_result[DMEM_IDX_W+1:2]];
+    // WB 数据选择：LW 取 dmem 读出值，其余（ALU/JAL/LUI）取 ALU 结果。
+    assign mem_wb_data = ex_mem.mem_read ? mem_rdata : ex_mem.alu_result;
+
+    // 向量后端与命令流的驱动逻辑：VECTOR_EN=0 时整块不 elaborate，标量前端
+    // 只会看到 g_novec 里常量拉平的耦合线。信号声明留在模块级、只把驱动
+    // 逻辑搬进 generate——与 m2s 同一套组织方式，驱动点只有这一份。
+    generate
+        if (VECTOR_EN != 0) begin : g_vec
+
+    // 描述符取数的两级组合路径：先算字地址，再从 dmem 读。放在块内而不是
+    // 模块级，s3s 剥掉后端时这两条线才不会留下「读未驱动信号」的口子。
+    assign desc_fetch_word = desc_word + {5'd0, fcnt};
+    assign desc_fetch_data = dmem[vec_word_addr(desc_fetch_word)];
 
     // 记分板命中：要用的 vreg 还有未退休写。按 op 查不同的位——
     //   VLE：查目的 vd（RAW 读旧值与 WAW 都由这一位挡住——单后端按序完成
@@ -635,8 +850,6 @@ module core_top (
     // M3 再加 job_active 一项：描述符取数与 done 写回期间，任何标量访存
     // 都停在 ID。升级路径相同，地址范围检测或间隙放行可以让轮询真正与
     // job 重叠；当前全量钉住下，轮询 LW 退化为等待完成。
-    logic [2:0] pending_vec_mem, pending_vec_mem_next;
-    logic       id_vec_is_mem, id_mem_barrier;
     assign id_vec_is_mem = id_is_vle || id_is_vse;
     assign id_mem_barrier = if_id.valid && (id_mem_read || id_mem_write) &&
                             ((pending_vec_mem != 3'd0) || job_active);
@@ -648,103 +861,12 @@ module core_top (
     // 无死锁：job 从不等待标量前端；被钉住的访存停在 if_id，不参与
     // mem_gate_open，更老的访存最多 2 拍排空。后端启动门只查 id_ex/
     // ex_mem，不会反过来等 if_id。
-    assign id_stall = id_load_use || id_vec_stall || id_vstart_stall ||
-                      id_mem_barrier;
-
     // 发射成功 ≠ 停顿：vec_issue 只让 ID/EX 拿 bubble，pc 与 IF/ID 照常
     // 前进（下一条指令继续取指）。冲刷优先于发射：taken 分支同拍必须杀死
     // 错误路径上的向量指令——它不得进队列、不得置记分板（与 M1「flush
     // 优先于 stall」同源）。VSTART 同理，不满足全部启动条件就不产生副作用。
     assign vec_issue = id_is_vec && !id_stall && !ex_taken;
     assign vstart_issue = id_is_vstart && !id_stall && !ex_taken;
-
-    // ---- EX 级：forwarding 选路 + ALU + 分支 / JAL 决议 + 访存地址计算 ----
-    // M2（继承 M1b）的两条 forwarding 路径都在 EX 入口：ALU、分支比较、访存地址与 store data
-    // 统一用选路后的 ex_rs1_v / ex_rs2_v，一条路径覆盖所有消费者。
-    //   EX/MEM → EX：生产者刚在 EX 算完，结果在 ex_mem.alu_result；
-    //   MEM/WB → EX：生产者在 WB，LW 的数据已在 mem_wb.wb_data（MEM 级选好的）。
-    // newest-first：EX/MEM 比 MEM/WB 年轻。同一条 rd 两段都命中时（连续两条
-    // 指令写同一寄存器）必须取 EX/MEM，否则拿到的是上一版旧值。
-    //
-    // 为什么没有第三条 WB→EX：WB 的写回沿就是本拍的时钟沿，写回后寄存器堆
-    // 已是新值；比 WB 更年轻的消费者在 ID 组合读就能拿到，距离 3 的情形由
-    // MEM/WB→ID 旁路处理。EX/MEM 里的 LW 只有地址、没有数据，但 load-use
-    // 检测保证消费者不会在 LW 位于 EX/MEM 时进 EX，所以这里不必排除 LW。
-    //
-    // ponytail: 不设 WB→EX 第三种 forwarding。WB 写回沿与 EX 同拍，值已进
-    // 寄存器堆；距离 3 的可见性由 ID 旁路显式补上。天花板是依赖 ID 读的
-    // 同沿语义；升级路径：若允许寄存器堆写穿透或把操作数读挪到 EX，可删
-    // ID 旁路，届时也不需要 WB→EX。
-    //
-    // 分支仍在 EX 决议（见文件头的 ponytail）：forwarding 只保证参与比较的
-    // 操作数已是最新值，决议时机与 2 拍冲刷惩罚都不变。
-    logic [31:0] ex_rs1_v, ex_rs2_v;
-    logic [31:0] ex_op_b, ex_result, ex_target;
-    logic        ex_taken;
-    logic        ex_fwd_rs1_exmem, ex_fwd_rs1_memwb;
-    logic        ex_fwd_rs2_exmem, ex_fwd_rs2_memwb;
-
-    // uses 门和 hazard 检测同口径：LUI/JAL 的伪源字段不参与选路。
-    assign ex_fwd_rs1_exmem = id_ex.uses_rs1 &&
-                              wb_hit(ex_mem.valid, ex_mem.wb_en, ex_mem.rd, id_ex.rs1);
-    assign ex_fwd_rs1_memwb = id_ex.uses_rs1 &&
-                              wb_hit(mem_wb.valid, mem_wb.wb_en, mem_wb.rd, id_ex.rs1);
-    assign ex_fwd_rs2_exmem = id_ex.uses_rs2 &&
-                              wb_hit(ex_mem.valid, ex_mem.wb_en, ex_mem.rd, id_ex.rs2);
-    assign ex_fwd_rs2_memwb = id_ex.uses_rs2 &&
-                              wb_hit(mem_wb.valid, mem_wb.wb_en, mem_wb.rd, id_ex.rs2);
-
-    always_comb begin
-        // 每口独立的 newest-first 三选一 mux；两条路径都未命中时直通 ID
-        // 锁存值。
-        if (ex_fwd_rs1_exmem)
-            ex_rs1_v = ex_mem.alu_result;
-        else if (ex_fwd_rs1_memwb)
-            ex_rs1_v = mem_wb.wb_data;
-        else
-            ex_rs1_v = id_ex.rs1_v;
-
-        if (ex_fwd_rs2_exmem)
-            ex_rs2_v = ex_mem.alu_result;
-        else if (ex_fwd_rs2_memwb)
-            ex_rs2_v = mem_wb.wb_data;
-        else
-            ex_rs2_v = id_ex.rs2_v;
-    end
-
-    always_comb begin
-        ex_op_b = id_ex.alu_use_imm ? id_ex.imm : ex_rs2_v;
-        case (id_ex.alu_op)
-            ALU_ADD: ex_result = ex_rs1_v + ex_op_b;
-            ALU_SUB: ex_result = ex_rs1_v - ex_op_b;
-            ALU_AND: ex_result = ex_rs1_v & ex_op_b;
-            ALU_OR:  ex_result = ex_rs1_v | ex_op_b;
-            ALU_XOR: ex_result = ex_rs1_v ^ ex_op_b;
-            // SLT 必须按有符号比较（与 M0 相同）：-1 < 1 为真。
-            ALU_SLT: ex_result = ($signed(ex_rs1_v) < $signed(ex_op_b)) ? 32'd1 : 32'd0;
-            ALU_LUI: ex_result = id_ex.imm;
-            ALU_JAL: ex_result = id_ex.pc + 32'd4;
-            default: ex_result = 32'd0;
-        endcase
-    end
-
-    // 分支目标 = 分支指令自身 pc + imm_b（不是 pc+4+imm），与 M0 语义一致。
-    assign ex_target = id_ex.pc + id_ex.imm;
-
-    // taken = JAL 无条件，或 BEQ/BNE 比较成立。比较用的是 forwarding 后的操作数：
-    // 「先 forwarding、再比较」，分支操作数依赖前一条指令时 taken 判定不会用旧值。
-    assign ex_taken = id_ex.valid &&
-                      (id_ex.is_jal ||
-                       (id_ex.is_beq && (ex_rs1_v == ex_rs2_v)) ||
-                       (id_ex.is_bne && (ex_rs1_v != ex_rs2_v)));
-
-    // ---- MEM 级：dmem 读写 ------------------------------------------------
-    // 读是组合的：地址来自 EX/MEM 的 alu_result，字对齐直接取 [9:2]。
-    // 写是时序的：SW 在 MEM 级的时钟沿写 dmem。
-    logic [31:0] mem_rdata, mem_wb_data;
-    assign mem_rdata   = dmem[ex_mem.alu_result[9:2]];
-    // WB 数据选择：LW 取 dmem 读出值，其余（ALU/JAL/LUI）取 ALU 结果。
-    assign mem_wb_data = ex_mem.mem_read ? mem_rdata : ex_mem.alu_result;
 
     // ---- M2 向量后端：逐 lane 执行 + 队列/ROB 的下一状态 ------------------
     // 后端是一个两态 FSM：
@@ -767,8 +889,6 @@ module core_top (
     // work 寄存器）或多执行单元，M2 不做。
 
     logic        be_complete;  // 后端完成拍（lane 3）：该拍末沿弹队列 + 压 ROB
-    logic        rob_retire;   // ROB 队头 done：退休沿
-    logic        be_start;     // IDLE 且队头可启动：本拍组合执行 lane 0
     logic        be_active;    // 本拍后端在动（启动拍或 RUN 拍）
     logic        be_head_store;
     logic [1:0]  be_lane;
@@ -820,7 +940,7 @@ module core_top (
     assign be_lane = (bstate == B_IDLE) ? 2'd0 : lane_cnt;
     // 字索引加法自然回绕：addr_word 8bit + lane 2bit，结果宽度 8bit。
     assign be_word = q[0].addr_word + {6'd0, be_lane};
-    assign be_lane_rdata = dmem[be_word];
+    assign be_lane_rdata = dmem[vec_word_addr(be_word)];
 
     // 向量源操作数：执行时读 vregs（不在发射时快照）。正确性由「队列按序 +
     // ROB 按序退休 + 发射时记分板查源」保证——源 vreg 若有未退休写，发射
@@ -945,7 +1065,6 @@ module core_top (
     // 相隔 6 拍。job_active 已钉住程序向量指令，FSM 是唯一生产者。
     // ponytail: 每条 micro-op 等完全退休再发，job 内没有重叠；天花板是比
     // 记分板感知的重叠生成慢。升级路径：源就绪时提前生成，并保留按序退休。
-    logic fsm_push;
     assign fsm_push = (jstate == J_GEN) &&
                       (q_count == 3'd0) && (rob_count == 3'd0);
 
@@ -1030,6 +1149,34 @@ module core_top (
             ((rob_retire && rob[0].is_mem) ? 3'd1 : 3'd0);
     end
 
+    // 三个 dmem 写来源的真值条件（优先级 done > VRED > VSE，见声明处注释）。
+    assign vec_done_we = (jstate == J_FLAG) && (q_count == 3'd0) &&
+                         (rob_count == 3'd0);
+    assign vec_vred_we = be_complete && (q[0].op == OP_VRED);
+    assign vec_vse_we  = be_active && be_head_store;
+    assign vec_dmem_we = vec_done_we || vec_vred_we || vec_vse_we;
+    assign vec_dmem_waddr = vec_done_we ? (desc_word + 8'd5) :
+                            vec_vred_we ? q[0].addr_word : be_word;
+    assign vec_dmem_wdata = vec_done_we ? 32'd1 :
+                            vec_vred_we ? work_next[31:0] :
+                            be_vs2_val[32 * be_lane +: 32];
+        end else begin : g_novec
+            // 没有向量后端：发射口、停顿、barrier、写口全部常量拉平。
+            // id_stall 退化成纯 load-use——与 m1b/m2s 的标量前端完全一致。
+            assign vec_issue       = 1'b0;
+            assign vstart_issue    = 1'b0;
+            assign id_vec_stall    = 1'b0;
+            assign id_vstart_stall = 1'b0;
+            assign id_mem_barrier  = 1'b0;
+            assign vec_dmem_we     = 1'b0;
+            assign vec_dmem_waddr  = 8'd0;
+            assign vec_dmem_wdata  = 32'd0;
+            assign vec_done_we     = 1'b0;
+            assign vec_vred_we     = 1'b0;
+            assign vec_vse_we      = 1'b0;
+        end
+    endgenerate
+
     // ---- 时序：流水线推进 ------------------------------------------------
     // 更新顺序按「从后往前」写：WB 用旧 MEM/WB 写回，再把后级寄存器的
     // 新值从旧前级搬过来。块内全部非阻塞赋值，读到的都是本拍开始时的值。
@@ -1045,38 +1192,13 @@ module core_top (
             for (int i = 0; i < 32; i++) begin
                 regs[i] <= 32'd0;
             end
-            for (int i = 0; i < 8; i++) begin
-                vregs[i] <= 128'd0;
-            end
             if_id.valid  <= 1'b0;
             id_ex.valid  <= 1'b0;
             ex_mem.valid <= 1'b0;
             mem_wb.valid <= 1'b0;
 
-            // M2 向量后端状态：计数与 FSM 必须显式清零（Verilator 2-state
-            // 不依赖初值）。队列/ROB 数组本身不复位——计数为 0 时不会有
-            // 任何逻辑读到它们的旧内容（退休逻辑用 rob_count 挡幽灵条目）。
-            q_count          <= 3'd0;
-            rob_count        <= 3'd0;
-            scoreboard       <= 8'd0;
-            pending_vec_mem  <= 3'd0;
-            bstate           <= B_IDLE;
-            lane_cnt         <= 2'd0;
-            work             <= 128'd0;
-
-            // M3：复位清 FSM / job_active / 取数计数。描述符寄存器不复位，
-            // 由第一次 J_FETCH 全量覆盖；jstate=J_IDLE 时不会读取旧内容。
-            jstate           <= J_IDLE;
-            job_active       <= 1'b0;
-            desc_word        <= 8'd0;
-            fcnt             <= 3'd0;
-            gen_step         <= 3'd0;
-            row_cnt          <= 8'd0;
-            w_row_ptr        <= 8'd0;
-            chunk_cnt        <= 8'd0;
-            w_chunk_ptr      <= 8'd0;
-            x_chunk_ptr      <= 8'd0;
-            chunks_minus1    <= 8'd0;
+            // 向量后端 / job FSM / vregs 的状态复位在这个时序块之外
+            // （g_vec_seq），VECTOR_EN=0 时那些状态根本不存在。
         end else begin
             // WB：写寄存器堆。rd==0 的写入被丢弃（x0 硬连线零），这是流水线
             // 化之后仍然成立的写守卫。
@@ -1092,34 +1214,14 @@ module core_top (
 
             // MEM：SW 写 dmem（bubble 与错误路径指令被 valid 挡在门外）。
             if (ex_mem.valid && ex_mem.mem_write) begin
-                dmem[ex_mem.alu_result[9:2]] <= ex_mem.store_data;
+                dmem[ex_mem.alu_result[DMEM_IDX_W+1:2]] <= ex_mem.store_data;
             end
 
-            // 后端 VSE 逐 lane 写 dmem。与标量 SW 共用同一时序块，互斥由
-            // 双向 barrier 保证：VSE 在飞时标量 SW 被钉在 ID，标量访存在
-            // EX/MEM 时后端不启动。lane0 写在启动沿（be_active 含启动拍）。
-            // VRED 是完成沿单字写，与 VSE 的 op 不同，写口天然互斥。
-            // ponytail: 不建独立向量写口 + 仲裁 mux，直接并进标量写口，
-            // 是改动最小、波形最直观的近路。天花板：互斥靠 barrier 而非
-            // 硬件检查，同沿双写会静默丢一个（测试会抓到）；单写口也限制
-            // 了后端吞吐。升级路径：统一写口 mux 或双口 dmem——地址重叠
-            // 检测真要上时一并做，M2 不做。
-            if (be_active && be_head_store) begin
-                dmem[be_word] <= be_vs2_val[32 * be_lane +: 32];
-            end
-
-            // VRED 是单字写：只在 lane3 完成沿把归约和写进 dmem，不能像
-            // VSE 那样逐 lane 写四个字。它与 VSE 的 op 不同，写口天然互斥。
-            if (be_complete && (q[0].op == OP_VRED)) begin
-                dmem[q[0].addr_word] <= work_next[31:0];
-            end
-
-            // J_FLAG 写 done：该拍 job_active 仍为 1，标量 SW 被钉在 ID，
-            // 不会与这个写口同沿冲突；VSE 与 job 也不会同飞。done 写与
-            // 标量 SW / VSE 共用同一个 always_ff，互斥是契约。
-            if ((jstate == J_FLAG) && (q_count == 3'd0) &&
-                (rob_count == 3'd0)) begin
-                dmem[desc_word + 8'd5] <= 32'd1;
+            // 向量/命令流对 dmem 的全部写入走同一条耦合写口（三个来源已在
+            // g_vec 里按优先级合成）。与标量 SW 同拍互斥由双向 barrier 保证：
+            // VSE 在飞时标量 SW 被钉在 ID，job 取数/done 写期间同样钉住。
+            if (vec_dmem_we) begin
+                dmem[vec_word_addr(vec_dmem_waddr)] <= vec_dmem_wdata;
             end
 
             // EX → EX/MEM。store data 用 EX 入口 forwarding 后的 ex_rs2_v：SW 的
@@ -1160,7 +1262,10 @@ module core_top (
                 id_ex.mem_write   <= id_mem_write;
                 id_ex.is_beq      <= id_is_beq;
                 id_ex.is_bne      <= id_is_bne;
+                id_ex.is_bltu     <= id_is_bltu;
+                id_ex.is_bgeu     <= id_is_bgeu;
                 id_ex.is_jal      <= id_is_jal;
+                id_ex.is_jalr     <= id_is_jalr;
                 id_ex.alu_use_imm <= id_alu_use_imm;
                 id_ex.alu_op      <= id_alu_op;
             end
@@ -1182,127 +1287,166 @@ module core_top (
                 if_id.instr <= if_instr;
                 pc          <= pc + 32'd4;
             end
+        end
+    end
 
-            // ---- M2 向量后端：队列 / 记分板 / ROB / FSM 的沿更新 ----------
-            // 退休：ROB 队头 done → 写 vregs、清记分板位（清位经
-            // scoreboard_next 完成）。每拍最多退休一条，这是向量寄存器堆
-            // 唯一的架构写入口。VSE 是存储：只弹 ROB，不写 vregs。
-            if (rob_retire && !rob[0].is_store) begin
-                vregs[rob[0].vd] <= rob[0].result;
-            end
-
-            // 队列与 ROB 整体换到 next 状态（弹出/压入/退休可在同一沿组合）。
-            for (int i = 0; i < 4; i++) begin
-                q[i]   <= q_next[i];
-                rob[i] <= rob_next[i];
-            end
-            q_count         <= q_count_next;
-            rob_count       <= rob_count_next;
-            scoreboard      <= scoreboard_next;
-            pending_vec_mem <= pending_vec_mem_next;
-
-            // ---- M3 job FSM：FETCH → GEN（R>0）或 FLAG（R=0）→ IDLE ----
-            // 发射沿把字节地址转成字索引（低 2 位按 LW/SW 同款忽略）；6 拍
-            // FETCH 每拍读一个字，fcnt==5 的沿按 R 进入 GEN 或 FLAG。FLAG 等
-            // q+rob 全空，下一拍硬件才看到退休沿后的计数变化，写 done 并清 job_active。
-            if (vstart_issue) begin
-                desc_word  <= id_vec_word;
-                job_active <= 1'b1;
-                jstate     <= J_FETCH;
-                fcnt       <= 3'd0;
-                gen_step   <= 3'd0;
-            end else begin
-                case (jstate)
-                    J_FETCH: begin
-                        case (fcnt)
-                            3'd0: desc_in_w  <= desc_fetch_data[9:2];
-                            3'd1: desc_w_w   <= desc_fetch_data[9:2];
-                            3'd2: desc_out_w <= desc_fetch_data[9:2];
-                            3'd3: desc_k     <= desc_fetch_data;
-                            3'd4: desc_r     <= desc_fetch_data;
-                            3'd5: desc_done  <= desc_fetch_data;
-                            default: ;
-                        endcase
-                        fcnt <= fcnt + 3'd1;
-                        if (fcnt == 3'd5) begin
-                            // R=0 保留 01 票空 job 的完成沿；R>=1 进入
-                            // 行/块循环。每次 FETCH 都从描述符重新初始化所有
-                            // 生成器状态，不依赖复位值，多 job 才不会串状态。
-                            jstate <= (desc_r != 32'd0) ? J_GEN : J_FLAG;
-                            gen_step <= 3'd0;
-                            row_cnt  <= 8'd0;
-                            w_row_ptr <= desc_w_w;
-                            // K>>2 是块数；FETCH 末沿锁存块数−1，GEN 不再
-                            // 做除法/移位。K>=4 且为 4 的倍数，减 1 不下溢。
-                            chunks_minus1 <= desc_k[9:2] - 8'd1;
-                            chunk_cnt   <= 8'd0;
-                            w_chunk_ptr <= desc_w_w;
-                            x_chunk_ptr <= desc_in_w;
-                        end
+    // 向量后端 / 队列 / ROB / job FSM 的沿更新。与标量 always_ff 分块只是为了
+    // 让 VECTOR_EN=0 能把整块时序逻辑剥掉：两块写的是互不相交的信号集合，
+    // 同一时钟沿上的非阻塞语义与原先单块完全一样。
+    generate
+        if (VECTOR_EN != 0) begin : g_vec_seq
+            always_ff @(posedge clk) begin
+                if (rst) begin
+                    // 计数与 FSM 必须显式清零（Verilator 2-state 不依赖初值）。
+                    // 队列/ROB 数组本身不复位——计数为 0 时不会有任何逻辑读到
+                    // 它们的旧内容（退休逻辑用 rob_count 挡幽灵条目）。
+                    for (int i = 0; i < 8; i++) begin
+                        vregs[i] <= 128'd0;
                     end
-                    J_GEN: begin
-                        if (fsm_push) begin
-                            case (gen_step)
-                                3'd3: begin  // VMAC：末块→VRED，否则下一块
-                                    // acc 跨块保持：块间不回 step0，VXOR 只在
-                                    // 行首执行。输入块指针每块前进 4，行首再复位。
-                                    if (chunk_cnt == chunks_minus1) begin
-                                        gen_step <= 3'd4;
-                                    end else begin
-                                        chunk_cnt   <= chunk_cnt + 8'd1;
-                                        w_chunk_ptr <= w_chunk_ptr + 8'd4;
-                                        x_chunk_ptr <= x_chunk_ptr + 8'd4;
-                                        gen_step    <= 3'd1;
-                                    end
-                                end
-                                3'd4: begin  // VRED：推进到下一行或结束
-                                    // 比较 R−1 而不是 row_cnt+1==R：最后一行
-                                    // 不会多做一次 8bit 加法，也不会把回绕误当进位。
-                                    // R 的有效范围与 256 字存储一致，截低 8bit。
-                                    if (row_cnt == (desc_r[7:0] - 8'd1)) begin
-                                        jstate <= J_FLAG;
-                                    end else begin
-                                        row_cnt   <= row_cnt + 8'd1;
-                                        w_row_ptr <= w_row_ptr + desc_k[7:0];
-                                        gen_step  <= 3'd0;
-                                        chunk_cnt   <= 8'd0;
-                                        w_chunk_ptr <= w_row_ptr + desc_k[7:0];
-                                        x_chunk_ptr <= desc_in_w;
-                                    end
-                                end
-                                default: gen_step <= gen_step + 3'd1;
-                            endcase
-                        end
-                    end
-                    J_FLAG: begin
-                        if ((q_count == 3'd0) && (rob_count == 3'd0)) begin
-                            job_active <= 1'b0;
-                            jstate     <= J_IDLE;
-                        end
-                    end
-                    default: ;  // J_IDLE 保持；非法状态不产生副作用
-                endcase
-            end
+                    q_count          <= 3'd0;
+                    rob_count        <= 3'd0;
+                    scoreboard       <= 8'd0;
+                    pending_vec_mem  <= 3'd0;
+                    bstate           <= B_IDLE;
+                    lane_cnt         <= 2'd0;
+                    work             <= 128'd0;
 
-            // 后端 FSM：IDLE 启动 lane 0（结果在 work_next 里，沿上锁存）；
-            // RUN 推进 lane；lane 3 完成的沿回 IDLE。压 ROB 与弹队列在上述
-            // next 阵列里已于同一沿完成，这里只负责状态与 work 累积。
-            if (bstate == B_IDLE) begin
-                if (be_start) begin
-                    work     <= work_next;
-                    lane_cnt <= 2'd1;
-                    bstate   <= B_RUN;
-                end
-            end else begin
-                work <= work_next;
-                if (lane_cnt == 2'd3) begin
-                    bstate   <= B_IDLE;
-                    lane_cnt <= 2'd0;
+                    // M3：复位清 FSM / job_active / 取数计数。描述符寄存器不复位，
+                    // 由第一次 J_FETCH 全量覆盖；jstate=J_IDLE 时不会读取旧内容。
+                    jstate           <= J_IDLE;
+                    job_active       <= 1'b0;
+                    desc_word        <= 8'd0;
+                    fcnt             <= 3'd0;
+                    gen_step         <= 3'd0;
+                    row_cnt          <= 8'd0;
+                    w_row_ptr        <= 8'd0;
+                    chunk_cnt        <= 8'd0;
+                    w_chunk_ptr      <= 8'd0;
+                    x_chunk_ptr      <= 8'd0;
+                    chunks_minus1    <= 8'd0;
                 end else begin
-                    lane_cnt <= lane_cnt + 2'd1;
+                // ---- M2 向量后端：队列 / 记分板 / ROB / FSM 的沿更新 ----------
+                // 退休：ROB 队头 done → 写 vregs、清记分板位（清位经
+                // scoreboard_next 完成）。每拍最多退休一条，这是向量寄存器堆
+                // 唯一的架构写入口。VSE 是存储：只弹 ROB，不写 vregs。
+                if (rob_retire && !rob[0].is_store) begin
+                    vregs[rob[0].vd] <= rob[0].result;
+                end
+
+                // 队列与 ROB 整体换到 next 状态（弹出/压入/退休可在同一沿组合）。
+                for (int i = 0; i < 4; i++) begin
+                    q[i]   <= q_next[i];
+                    rob[i] <= rob_next[i];
+                end
+                q_count         <= q_count_next;
+                rob_count       <= rob_count_next;
+                scoreboard      <= scoreboard_next;
+                pending_vec_mem <= pending_vec_mem_next;
+
+                // ---- M3 job FSM：FETCH → GEN（R>0）或 FLAG（R=0）→ IDLE ----
+                // 发射沿把字节地址转成字索引（低 2 位按 LW/SW 同款忽略）；6 拍
+                // FETCH 每拍读一个字，fcnt==5 的沿按 R 进入 GEN 或 FLAG。FLAG 等
+                // q+rob 全空，下一拍硬件才看到退休沿后的计数变化，写 done 并清 job_active。
+                if (vstart_issue) begin
+                    desc_word  <= id_vec_word;
+                    job_active <= 1'b1;
+                    jstate     <= J_FETCH;
+                    fcnt       <= 3'd0;
+                    gen_step   <= 3'd0;
+                end else begin
+                    case (jstate)
+                        J_FETCH: begin
+                            case (fcnt)
+                                3'd0: desc_in_w  <= desc_fetch_data[9:2];
+                                3'd1: desc_w_w   <= desc_fetch_data[9:2];
+                                3'd2: desc_out_w <= desc_fetch_data[9:2];
+                                3'd3: desc_k     <= desc_fetch_data;
+                                3'd4: desc_r     <= desc_fetch_data;
+                                3'd5: desc_done  <= desc_fetch_data;
+                                default: ;
+                            endcase
+                            fcnt <= fcnt + 3'd1;
+                            if (fcnt == 3'd5) begin
+                                // R=0 保留 01 票空 job 的完成沿；R>=1 进入
+                                // 行/块循环。每次 FETCH 都从描述符重新初始化所有
+                                // 生成器状态，不依赖复位值，多 job 才不会串状态。
+                                jstate <= (desc_r != 32'd0) ? J_GEN : J_FLAG;
+                                gen_step <= 3'd0;
+                                row_cnt  <= 8'd0;
+                                w_row_ptr <= desc_w_w;
+                                // K>>2 是块数；FETCH 末沿锁存块数−1，GEN 不再
+                                // 做除法/移位。K>=4 且为 4 的倍数，减 1 不下溢。
+                                chunks_minus1 <= desc_k[9:2] - 8'd1;
+                                chunk_cnt   <= 8'd0;
+                                w_chunk_ptr <= desc_w_w;
+                                x_chunk_ptr <= desc_in_w;
+                            end
+                        end
+                        J_GEN: begin
+                            if (fsm_push) begin
+                                case (gen_step)
+                                    3'd3: begin  // VMAC：末块→VRED，否则下一块
+                                        // acc 跨块保持：块间不回 step0，VXOR 只在
+                                        // 行首执行。输入块指针每块前进 4，行首再复位。
+                                        if (chunk_cnt == chunks_minus1) begin
+                                            gen_step <= 3'd4;
+                                        end else begin
+                                            chunk_cnt   <= chunk_cnt + 8'd1;
+                                            w_chunk_ptr <= w_chunk_ptr + 8'd4;
+                                            x_chunk_ptr <= x_chunk_ptr + 8'd4;
+                                            gen_step    <= 3'd1;
+                                        end
+                                    end
+                                    3'd4: begin  // VRED：推进到下一行或结束
+                                        // 比较 R−1 而不是 row_cnt+1==R：最后一行
+                                        // 不会多做一次 8bit 加法，也不会把回绕误当进位。
+                                        // R 的有效范围与 256 字存储一致，截低 8bit。
+                                        if (row_cnt == (desc_r[7:0] - 8'd1)) begin
+                                            jstate <= J_FLAG;
+                                        end else begin
+                                            row_cnt   <= row_cnt + 8'd1;
+                                            w_row_ptr <= w_row_ptr + desc_k[7:0];
+                                            gen_step  <= 3'd0;
+                                            chunk_cnt   <= 8'd0;
+                                            w_chunk_ptr <= w_row_ptr + desc_k[7:0];
+                                            x_chunk_ptr <= desc_in_w;
+                                        end
+                                    end
+                                    default: gen_step <= gen_step + 3'd1;
+                                endcase
+                            end
+                        end
+                        J_FLAG: begin
+                            if ((q_count == 3'd0) && (rob_count == 3'd0)) begin
+                                job_active <= 1'b0;
+                                jstate     <= J_IDLE;
+                            end
+                        end
+                        default: ;  // J_IDLE 保持；非法状态不产生副作用
+                    endcase
+                end
+
+                // 后端 FSM：IDLE 启动 lane 0（结果在 work_next 里，沿上锁存）；
+                // RUN 推进 lane；lane 3 完成的沿回 IDLE。压 ROB 与弹队列在上述
+                // next 阵列里已于同一沿完成，这里只负责状态与 work 累积。
+                if (bstate == B_IDLE) begin
+                    if (be_start) begin
+                        work     <= work_next;
+                        lane_cnt <= 2'd1;
+                        bstate   <= B_RUN;
+                    end
+                end else begin
+                    work <= work_next;
+                    if (lane_cnt == 2'd3) begin
+                        bstate   <= B_IDLE;
+                        lane_cnt <= 2'd0;
+                    end else begin
+                        lane_cnt <= lane_cnt + 2'd1;
+                    end
+                end
                 end
             end
         end
-    end
+    endgenerate
 
 endmodule

@@ -19,6 +19,8 @@ LoomNPU 是一个紧凑、周期精确的 RTL 实现，包含 RISC-V 标量核�
 
 档位二把 M2 的同一份 RTL 参数化为纯标量 **m2s** 与加向量 **m2** 两档，补上共享的单周期 `MUL`，并在相同数据与相同结果地址上测量 16 元素点积的公平周期对比。
 
+档位三让裸机 C 从复位直接跑起来：`core_m3.sv` 参数化为 **s3**（16 KiB 指令 / 64 KiB 数据的哈佛布局，补上 `AUIPC`、`JALR`、`MUL`、`BLTU`、`BGEU`，向量与命令流照旧启用）与 **s3s**（同源码，在 elaboration 期剥掉向量后端与 job 控制器），运行交叉编译的 RV32IM 探针。
+
 微架构借鉴开源 [Google Coral NPU](https://github.com/google-coral/coralnpu) 的发射 / 执行分离与队列解耦组织；命令流设计采用 ARM Ethos-U 与 NVIDIA NVDLA 的描述符和 job 提交模式。
 
 ## 核心能力
@@ -26,6 +28,7 @@ LoomNPU 是一个紧凑、周期精确的 RTL 实现，包含 RISC-V 标量核�
 - **RV32I 子集标量核**：提供单周期基线及两种五级流水线变体。
 - **共享 RV32M `MUL`**：m2s/m2 两档在 EX 单周期产生乘积的低 32 位。
 - **参数化标量 / 向量档**：同一份 `core_m2.sv` 通过 `VECTOR_EN` 在 elaboration 期选档。
+- **裸机 C 启动**：s3/s3s 从同一份 ELF 拆出指令 / 数据两份映像，启动代码自建栈并清零 `.bss`，探针经过真实 `MUL` 与远超旧 256 字边界的数据访问。
 - **完整的冒险处理**：包含全停顿与 forwarding 两种流水线实现，覆盖分支冲刷和 load-use 停顿。
 - **128-bit 向量后端**：4 个 32-bit lane、4 条自定义向量指令、4 项指令队列、4 项 ROB，以及基于 scoreboard 的依赖跟踪。
 - **解耦执行**：允许独立标量算术与向量计算重叠，同时保持内存访问顺序。
@@ -45,8 +48,10 @@ LoomNPU 是一个紧凑、周期精确的 RTL 实现，包含 RISC-V 标量核�
 | **M2** | 解耦向量后端 | 已完成 | 46/46 |
 | **m2s** | 由 `core_m2.sv` 生成的纯标量档 | 已完成 | 35/35 |
 | **M3** | 描述符驱动的命令流执行 | 已完成 | 56/56 |
+| **s3** | 由 `core_m3.sv` 生成的裸机档（16 KiB / 64 KiB、扩展标量 ISA） | 已完成 | 2/2 |
+| **s3s** | 剥离向量与 job 控制器的裸机档 | 已完成 | 3/3 |
 
-六种配置均独立构建并通过全部测试，无 skip。完整回归共 **200 项测试**。
+八种配置均独立构建并通过全部测试，无 skip。完整回归共 **205 项测试**（200 项标量 / 向量 / 命令流测试加 5 项裸机测试）；裸机映像装载器另有 31 项独立检查。
 
 ## 体系结构
 
@@ -199,6 +204,18 @@ M1b 相对 M1a 消除了 **14 个实测终点前停顿气泡**。M1a 周期数�
 
 完整程序、`N−1` / `N` 精确夹逼、周期对账与复现命令见[档位二周期对比](docs/s2-cycle-comparison.md)。
 
+### 裸机启动（档位三）
+
+交叉编译的 RV32IM 探针在 s3 与 s3s 上都从复位直接启动。`result = 66` 与 `done_flag = 1` 首次同时成立的周期为 **N = 64**（两档相同）。`compute` 位于 `0x400`，结果写进 `dmem` 字 256（`0x10400`）；`0x10000` 处的 `low_word` 保持 `0x11223344`，高位字推进到 `0x55667789`——任何 8 位地址截断都会让这条断言失败。
+
+| 档 | 程序 | 周期 | 说明 |
+| --- | --- | ---: | --- |
+| s3 | `tb/bare/probe.c`（RV32IM，16 KiB / 64 KiB） | **64** | 真实 `MUL`、栈 `SW/LW`、`auipc`+`jalr` 调用与返回 |
+| s3s | 同一份映像，剥掉向量与 job 控制器 | **64** | 架构状态完全一致 |
+| s3s | custom-0 探针 vs NOP 孪生 | **12 / 12** | 周期与数据存储器逐字相同：custom-0 在此等价于 NOP |
+
+映像区间、工具版本与白名单 / 拒绝夹具记录在 `DEVNOTES.md` 与 `docs/adr/0004-bare-metal-tiers.md`。
+
 完整周期表、微操作发射沿、停顿窗口与复现命令见：
 
 - [M1 周期对比](docs/m1-cycle-comparison.md)
@@ -258,6 +275,8 @@ make CORE=m1b    # 26 项测试
 make CORE=m2     # 46 项测试
 make CORE=m2s    # 35 项测试
 make CORE=m3     # 56 项测试
+make CORE=s3     # 2 项裸机测试
+make CORE=s3s    # 3 项裸机测试（复用 s3 两例 + custom-0 等价性）
 ```
 
 运行定向测试：
@@ -269,6 +288,15 @@ make CORE=m2s TESTCASE=test_dot16_scalar
 make CORE=m2  TESTCASE=test_dot16_vector
 make CORE=m3 TESTCASE=test_job_decouple
 make CORE=m3 TESTCASE=test_post_job_vec
+make CORE=s3 TESTCASE=test_bare_boot
+make CORE=s3s TESTCASE=test_custom0_is_nop
+```
+
+裸机工具链与仿真分开：
+
+```bash
+make -C tb/bare all     # 交叉编译探针，产出 tb/hex/bare_probe.*.hex
+make -C tb/bare check   # 31 项装载器检查：ELF 事实、三份拒绝夹具、映像防漂移
 ```
 
 每种配置使用独立的 `sim_build/<core>` 构建目录，避免旧 Verilator 二进制污染跨配置对比。
@@ -299,6 +327,9 @@ tb/
   test_m2.py              46 项解耦向量后端测试
   test_m2s.py             35 项纯标量档测试
   test_m3.py              56 项命令流测试
+  test_s3.py              2 项裸机启动测试
+  test_s3s.py             3 项纯标量裸机测试（导入 test_s3）
+  bare/                   rv32im 交叉工具链：probe.c、link.ld、elf2img.py、装载器检查
   hex/                    64 个手写程序及逐行汇编说明
 docs/
   m1-cycle-comparison.md  三核周期对比与气泡账
@@ -336,16 +367,18 @@ GLOSSARY.md                硬件与项目术语表
 - [自定义向量编码决策](docs/adr/0001-custom-vector-encoding.md)
 - [命令流体系结构决策](docs/adr/0002-command-stream-execution.md)
 - [参数化两档与 MUL 基线决策](docs/adr/0003-parameterized-tiers-mul-baseline.md)
+- [裸机两档决策](docs/adr/0004-bare-metal-tiers.md)
 
 ## 范围与限制
 
 - m0/m1/m3 使用 13 条指令的 RV32I 子集；m2s/m2 仅额外实现 RV32M `MUL`，不含 `MULH`、除法与取余。
-- 不包含中断、异常、CSR、`JALR` 与移位指令。
+- s3/s3s 额外实现 `AUIPC`、`JALR`、`MUL`、`BLTU`、`BGEU`（`EXT_ISA=1`）；它们启动的 RV32IM 程序仍限于这条审计过的白名单。移位、`DIV`/`REM` 与 `MULH` 仍不实现。
+- 不包含中断、异常与 CSR。
 - 向量部分采用紧凑自定义编码，不兼容 RVV 1.0。
 - m2s/m2 对比只是一个点积 kernel 的周期数比，不是频率、功耗或面积结果。
 - M3 job 以排空串行方式生成微操作，优先保证 job 内周期行为确定，而非追求微操作间重叠。
 - 软件通过轮询 `done` 检测完成；当前粗 barrier 下，轮询 LW 只在 job 完成后放行。
-- 非法 `K`/`R` 不会触发 trap。8-bit 计数器与 256 字存储器是刻意的实现边界。
+- 非法 `K`/`R` 不会触发 trap。8-bit 计数器是刻意的实现边界；m3 保持 256 字存储器，s3/s3s 通过 elaboration 参数加宽。向量 / job 的地址字段仍是 8 位页内偏移，因此 s3 上的向量访问在后续票加宽字段前仍局限在数据存储器前 256 字。
 - Verilator 结果是周期精确的仿真数据，不是频率、功耗或面积指标。
 - 仓库尚未指定 `LICENSE`。在适用法律例外之外进行再分发或复用前，请先取得作者许可。
 

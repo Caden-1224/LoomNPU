@@ -1,0 +1,56 @@
+# 双档裸机 C 探针（票 01）：一个 ELF → imem/dmem 两份镜像 + 载入前检查。
+# 交叉工具链只在 WSL 里，所以从仓库根用 `make -C tb/bare all check` 调起来。
+#
+# 为什么映像由 elf2img.py 摆位而不是 `objcopy -O binary`：ELF 里 .text 与
+# .text.hi 之间隔着 0x400 的空洞，objcopy 会把两段首尾相接，镜像整体错位——
+# 而「越过旧核 256 字边界」正是这一票的判据，错位会让判据失效。
+#
+# -fno-pie / -mno-relax 是必须的，不是口味：默认 PIE 下 ld 会为 __bss_start
+# 之类的符号生成 R_RISCV_HI20（pi 变体）重定位，裸机链接直接报
+# "can not be used when making a shared object"。
+# 注意用 := 而不是 ?=：make 自带 CC=cc 的默认值，`CC ?=` 永远不会生效，
+# 报错会是宿主 gcc 不认 -mabi=ilp32——这条踩过一次。
+CROSS   ?= riscv64-linux-gnu-
+CC      := $(CROSS)gcc
+OBJDUMP := $(CROSS)objdump
+PYTHON  ?= python3
+
+CFLAGS  := -march=rv32im -mabi=ilp32 -mcmodel=medlow -fno-pic -fno-pie -no-pie \
+           -mno-relax -ffreestanding -nostdlib -O1 -Wall -Wextra \
+           -fno-builtin -fno-asynchronous-unwind-tables -fno-unwind-tables
+LDLINK  := -T link.ld -Wl,--no-relax -Wl,--build-id=none   # link.ld 丢弃 .note*，别让 ld 为 build-id 发无谓警告
+OUT     := ../hex/bare_probe
+
+# 三份「必须被拒」的夹具。每一份都来自同一套工具链，只换一个变量：
+#   reject_range   —— 坏的链接脚本把 .text.hi 摆到 imem 之外；
+#   reject_div     —— 手写汇编里的 div，不在 s3/s3s 的标量 ISA 内；
+#   reject_compact —— 误用 -march=rv32imc，编译器真的产出压缩指令。
+REJECTS := reject_range.elf reject_div.elf reject_compact.elf
+
+.PHONY: all check dump clean
+
+all: $(OUT).json $(REJECTS)
+
+probe.elf: probe.c link.ld
+	$(CC) $(CFLAGS) $(LDLINK) -Wl,-Map=probe.map -o $@ probe.c
+
+reject_range.elf: probe.c bad_range.ld
+	$(CC) $(CFLAGS) -T bad_range.ld -Wl,--no-relax -o $@ probe.c
+
+reject_div.elf: reject_div.S link.ld
+	$(CC) $(CFLAGS) $(LDLINK) -o $@ reject_div.S
+
+reject_compact.elf: probe.c link.ld
+	$(CC) $(CFLAGS) -march=rv32imc $(LDLINK) -o $@ probe.c
+
+$(OUT).json: probe.elf elf2img.py
+	$(PYTHON) elf2img.py probe.elf $(OUT)
+
+check: all
+	$(PYTHON) test_loader.py
+
+dump: probe.elf
+	$(OBJDUMP) -d -M no-aliases $<
+
+clean:
+	rm -f probe.elf probe.map $(REJECTS) $(OUT).imem.hex $(OUT).dmem.hex $(OUT).json

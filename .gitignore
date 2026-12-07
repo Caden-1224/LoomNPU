@@ -5,3 +5,7 @@ tb/dump.fst
 tb/__pycache__/
 *.pyc
 .venv/
+tb/bare/*.elf
+tb/bare/*.map
+tb/bare/*.lst
+tb/bare/__pycache__/

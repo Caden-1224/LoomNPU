@@ -1,0 +1,40 @@
+{
+  "bss": {
+    "end": 66576,
+    "section": ".bss",
+    "start": 66564
+  },
+  "dmem_words": 257,
+  "elf": "probe.elf",
+  "entry": 0,
+  "full_dmem_words": 16384,
+  "full_imem_words": 4096,
+  "imem_words": 4096,
+  "mnemonics": {
+    "addi": 14,
+    "auipc": 1,
+    "bgeu": 1,
+    "bltu": 1,
+    "jal": 2,
+    "jalr": 2,
+    "lui": 8,
+    "lw": 6,
+    "mul": 1,
+    "sw": 8
+  },
+  "stack": {
+    "bottom": 129792,
+    "top": 130816
+  },
+  "symbols": {
+    "_entry": 0,
+    "bss_word": 66572,
+    "compute": 1024,
+    "done_flag": 66564,
+    "high_word": 66560,
+    "in_a": 65540,
+    "in_b": 65544,
+    "low_word": 65536,
+    "result": 66568
+  }
+}

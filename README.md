@@ -19,6 +19,8 @@ Every milestone is backed by reproducible cocotb regression, exact-cycle asserti
 
 Tier 2 parameterizes the M2 RTL into scalar-only **m2s** and vector-enabled **m2** configurations, adds a shared single-cycle `MUL`, and measures a fair 16-element dot-product comparison on identical data and output addresses.
 
+Tier 3 boots bare-metal C. `core_m3.sv` is parameterized into **s3** (16 KiB instruction / 64 KiB data Harvard layout, `AUIPC`/`JALR`/`MUL`/`BLTU`/`BGEU`, vectors and command stream enabled) and **s3s** (the same source with the vector backend and job controller stripped at elaboration), then runs a cross-compiled RV32IM probe straight out of reset.
+
 The microarchitecture draws on the dispatch/execute separation and queue-based decoupling of the open-source [Google Coral NPU](https://github.com/google-coral/coralnpu). The command-stream design follows descriptor and job-submission patterns used by ARM Ethos-U and NVIDIA NVDLA.
 
 ## Core capabilities
@@ -26,6 +28,7 @@ The microarchitecture draws on the dispatch/execute separation and queue-based d
 - **RV32I subset scalar core** with a single-cycle baseline and two five-stage pipeline variants.
 - **Shared RV32M `MUL`** in the m2s/m2 configurations, producing the low 32-bit product in one EX cycle.
 - **Parameterized scalar/vector tiers** elaborated from the same `core_m2.sv` with `VECTOR_EN`.
+- **Bare-metal C boot** on s3/s3s: separate instruction and data images from one ELF, startup code that builds the stack and clears `.bss`, real `MUL`, and data accesses far beyond the old 256-word boundary.
 - **Hazard-correct pipeline** with full-stall and forwarding implementations, including branch flush and load-use handling.
 - **128-bit vector backend** with four 32-bit lanes, four custom vector instructions, a 4-entry instruction queue, a 4-entry ROB, and scoreboard-based dependency tracking.
 - **Decoupled execution** allowing independent scalar arithmetic to overlap with vector work while preserving memory ordering.
@@ -45,8 +48,10 @@ The microarchitecture draws on the dispatch/execute separation and queue-based d
 | **M2** | Decoupled vector backend | Complete | 46/46 tests |
 | **m2s** | Scalar-only tier from `core_m2.sv` | Complete | 35/35 tests |
 | **M3** | Descriptor-driven command-stream execution | Complete | 56/56 tests |
+| **s3** | Bare-metal C boot from `core_m3.sv` (16 KiB / 64 KiB, extended scalar ISA) | Complete | 2/2 tests |
+| **s3s** | Bare-metal boot with vectors and job controller stripped | Complete | 3/3 tests |
 
-All six configurations build and pass independently with no skips. The full regression contains **200 tests**.
+All eight configurations build and pass independently with no skips. The full regression contains **205 tests** (200 scalar/vector/command-stream tests plus 5 bare-metal tests); the bare-metal image loader additionally runs 31 standalone checks.
 
 ## Architecture
 
@@ -186,6 +191,18 @@ M1b removes **14 measured pre-terminal stall bubbles** relative to M1a. M1a's hi
 
 These figures quantify overlap under the current scheduling policy. Frequency, power, and area are outside the simulation measurement scope.
 
+### Bare-metal boot (tier 3)
+
+A cross-compiled RV32IM probe runs straight out of reset on s3 and s3s. First cycle at which `result = 66` and `done_flag = 1` both hold: **N = 64** cycles (identical on both tiers). The `compute` function lives at `0x400` and writes `dmem` word 256 (`0x10400`); `low_word` at `0x10000` keeps `0x11223344` while the high word advances to `0x55667789`, which fails on any 8-bit address truncation.
+
+| Tier | Program | Cycles | Note |
+| --- | --- | ---: | --- |
+| s3 | `tb/bare/probe.c` (RV32IM, 16 KiB / 64 KiB) | **64** | Real `MUL`, stack `SW/LW`, `auipc`+`jalr` call and return |
+| s3s | same images, vectors + job controller stripped | **64** | Identical architectural state |
+| s3s | custom-0 probe vs NOP twin | **12 / 12** | Equal cycles and identical data memory: custom-0 is a NOP here |
+
+Image ranges, tool versions, and the white-list/reject fixtures are recorded in `DEVNOTES.md` and `docs/adr/0004-bare-metal-tiers.md`.
+
 ### Parameterized-tier dot-product comparison
 
 The same 16-element int32 dot-product kernel runs in m2s and m2 with identical input data and the same result address. Both produce **816** at `dmem[32]`.
@@ -258,6 +275,8 @@ make CORE=m1b    # 26 tests
 make CORE=m2     # 46 tests
 make CORE=m2s    # 35 tests
 make CORE=m3     # 56 tests
+make CORE=s3     # 2 bare-metal tests
+make CORE=s3s    # 3 bare-metal tests (2 reused from s3 + custom-0 equivalence)
 ```
 
 Run a focused test:
@@ -269,6 +288,15 @@ make CORE=m2s TESTCASE=test_dot16_scalar
 make CORE=m2  TESTCASE=test_dot16_vector
 make CORE=m3 TESTCASE=test_job_decouple
 make CORE=m3 TESTCASE=test_post_job_vec
+make CORE=s3 TESTCASE=test_bare_boot
+make CORE=s3s TESTCASE=test_custom0_is_nop
+```
+
+The bare-metal toolchain is separate from the simulator:
+
+```bash
+make -C tb/bare all     # cross-compile the probe and emit tb/hex/bare_probe.*.hex
+make -C tb/bare check   # 31 loader checks: ELF facts, three reject fixtures, image drift
 ```
 
 Each configuration uses an isolated `sim_build/<core>` directory, preventing stale Verilator binaries from contaminating cross-configuration comparisons.
@@ -289,7 +317,7 @@ rtl/
   core_top.sv             M0 single-cycle baseline
   core_m1.sv              M1 five-stage pipeline (FORWARD=0/1)
   core_m2.sv              M2 decoupled vector backend + VECTOR_EN tiers (m2/m2s)
-  core_m3.sv              M3 command-stream controller
+  core_m3.sv              M3 command stream + s3/s3s bare-metal tiers (IMEM_IDX_W/DMEM_IDX_W/VECTOR_EN/EXT_ISA)
 tb/
   Makefile                Configuration selection and isolated build directories
   common.py               Shared clock, reset, hex loading, and assertion helpers
@@ -299,7 +327,11 @@ tb/
   test_m2.py              46 decoupled vector backend tests
   test_m2s.py             35 scalar-only tier tests
   test_m3.py              56 command-stream tests
-  hex/                    64 hand-written programs with line-by-line assembly
+  test_s3.py              2 bare-metal boot tests
+  test_s3s.py             3 scalar-only bare-metal tests (imports test_s3)
+  bare/                   rv32im cross toolchain: probe.c, link.ld, elf2img.py, loader checks
+  hex/                    hand-written programs plus the bare-metal images
+                          (bare_probe.{imem,dmem}.hex, custom0_vstart / nop_twin)
 docs/
   m1-cycle-comparison.md   Three-core cycle comparison and bubble accounting
   m2-cycle-observation.md  Vector timing, decoupling, and stall behavior
@@ -336,16 +368,18 @@ The current M0–M3 and tier-2 scope is complete. Planned follow-up work include
 - [Custom vector encoding decision](docs/adr/0001-custom-vector-encoding.md)
 - [Command-stream architecture decision](docs/adr/0002-command-stream-execution.md)
 - [Parameterized tiers and MUL baseline decision](docs/adr/0003-parameterized-tiers-mul-baseline.md)
+- [Bare-metal tiers decision](docs/adr/0004-bare-metal-tiers.md)
 
 ## Scope and limitations
 
 - m0/m1/m3 use a 13-instruction RV32I subset. m2s/m2 add only RV32M `MUL`; `MULH`, division, and remainder are not implemented.
-- Interrupts, exceptions, CSRs, `JALR`, and shift instructions are not implemented.
+- s3/s3s additionally implement `AUIPC`, `JALR`, `MUL`, `BLTU`, and `BGEU` (`EXT_ISA=1`); the RV32IM programs they boot are still limited to that audited white list. Shifts, `DIV`/`REM`, and `MULH` remain unimplemented.
+- Interrupts, exceptions, and CSRs are not implemented.
 - The vector extension is a compact custom encoding and is not RVV 1.0 compatible.
 - The m2s/m2 comparison is a cycle-count ratio for one dot-product kernel, not a frequency, power, or area result.
 - M3 jobs generate micro-operations in drain-serial order, favoring deterministic cycle behavior over overlap within a job.
 - Completion is detected by polling `done`; with the current coarse memory barrier, the polling load is released only after job completion.
-- Invalid `K`/`R` values do not raise traps. The 8-bit counters and 256-word memories are deliberate implementation boundaries.
+- Invalid `K`/`R` values do not raise traps. The 8-bit counters are a deliberate implementation boundary; m3 keeps 256-word memories, while s3/s3s widen them through elaboration parameters. The vector/job address fields are still 8-bit page offsets, so vector accesses on s3 stay within the first 256 data words until a later ticket widens them.
 - Verilator results are cycle-accurate simulation data, not frequency, power, or area measurements.
 - The repository does not yet include a `LICENSE` file. Confirm permission with the author before redistribution or reuse beyond applicable legal exceptions.
 

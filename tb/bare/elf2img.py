@@ -15,6 +15,8 @@ objcopy 会把两个 section 首尾相接（丢掉空洞），镜像就整体错
      真实助记符，所以拿 alias 糊过检查的招式在这里会显形。
      压缩指令（低 2 位 != 11）、未知编码（objdump 吐 `<unknown>`）、
      白名单外的助记符（div/fence/csr*/ecall/…）一律拒绝。
+     唯一的例外是 VSTART：它没有 GNU 助记符、软件只能写 `.word 编码`，
+     所以按精确字模式放行（VSTART_MASK / VSTART_VALUE）。
 
 白名单不是拍脑袋写的：它必须与 RTL 的标量译码逐条对齐（见 rtl/core_m3.sv 的
 EXT_ISA 分支）。加了指令没加白名单 → 本脚本拒绝；加了白名单没加 RTL →
@@ -42,6 +44,15 @@ ALLOWED = {
     "jal", "jalr",                                     # 调用/返回/循环
     "mul",                                              # RV32M 最小充分集
 }
+
+# VSTART 是自定义指令，GNU 汇编没有助记符，所以软件只能写 `.word 编码`；
+# objdump 对它吐 `<unknown>`，白名单查不到。放行的办法是比对「精确字模式」：
+# 只认 opcode/funct3/rd 三个字段，rs1（描述符基址）和 imm 允许变化——
+#   编码 = (imm<<20) | (rs1<<15) | (funct3=100<<12) | (rd=0<<7) | (opcode=0x0B)
+# 白名单式的「只放 0x0005400B」不够：rs1 换寄存器或换成别的描述符地址就该同样
+# 合法，而那些要拦的（别的 funct3、rd≠0、别的 opcode）与这三个字段无关。
+VSTART_MASK = 0x7FFF      # opcode[6:0] | rd[11:7] | funct3[14:12]
+VSTART_VALUE = 0x400B     # opcode 0x0B、rd 0、funct3 100
 
 TOOL = {
     "readelf": "riscv64-linux-gnu-readelf",
@@ -182,6 +193,8 @@ def check_instructions(elf):
     for addr, word, mnem in instructions(elf):
         if (word & 0b11) != 0b11:
             errs.append(f"{addr:#010x} [{_section_of(addr, secs)}] {word:#010x} 是压缩指令")
+        elif (word & VSTART_MASK) == VSTART_VALUE:
+            mnem = "vstart"     # 唯一放行的自定义编码，按字段模式精确比对
         elif mnem not in ALLOWED:
             errs.append(f"{addr:#010x} [{_section_of(addr, secs)}] {word:#010x} "
                         f"助记符 {mnem!r} 不在白名单")
@@ -236,9 +249,6 @@ def build(elf, out_prefix, tmp="/tmp/elf2img.bin"):
         with open(out_prefix + suffix, "w", encoding="ascii", newline="\n") as f:
             f.writelines(f"{w:08X}\n" for w in ws)
 
-    used = {k: syms[k] for k in ("result", "done_flag", "bss_word", "low_word",
-                                 "high_word", "in_a", "in_b", "_entry", "compute")
-            if k in syms}
     meta = {
         "elf": os.path.basename(elf),
         "entry": info["entry"],
@@ -246,7 +256,7 @@ def build(elf, out_prefix, tmp="/tmp/elf2img.bin"):
         "dmem_words": len(dmem_w),
         "full_imem_words": IMEM_BYTES // 4,
         "full_dmem_words": DMEM_BYTES // 4,
-        "symbols": used,
+        "symbols": dict(sorted(syms.items())),
         "bss": bss,
         "stack": {"top": info["stack_top"], "bottom": info["stack_bottom"]},
         "mnemonics": dict(sorted(mnem_hist.items())),

@@ -27,8 +27,13 @@
     "top": 130816
   },
   "symbols": {
+    "__bss_end": 66576,
+    "__bss_start": 66564,
+    "__stack_bottom": 129792,
+    "__stack_top": 130816,
     "_entry": 0,
     "bss_word": 66572,
+    "c_start": 12,
     "compute": 1024,
     "done_flag": 66564,
     "high_word": 66560,

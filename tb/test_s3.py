@@ -29,6 +29,162 @@ from common import (
     run_until,
 )
 
+# ============================================================================
+# 票 02：C 提交并复用 M3 描述符（tb/bare/job_probe.c，布局 job.ld）
+#
+# 判据与票 01 不同：那里证明的是「镜像能越过旧边界」，这里证明的是「软件能驱动
+# 后端」——描述符由 C 填、VSTART 由 C 发、done 由硬件写，然后同一个描述符地址
+# 被重写一次，第二个 job 整条通路（输入、权重、输出、计数）都在旧 256 字边界之上。
+#
+# 下面的字索引全部来自 job.ld 的地址表（字节地址减 0x10000 再除以 4），不手写
+# 地址：布局脚本与测试写的是同一张表的两面。
+# ============================================================================
+JOB_PREFIX = "bare_job"
+
+JOB_A_IN, JOB_A_W, JOB_A_OUT = 64, 68, 72        # job A：K=4、R=1，合计 10
+APP_Y0, APP_Y1, APP_DONE = 100, 101, 102        # C 发布的应用可见结果
+DESC = 300                                      # 描述符基址：in/w/out/K/R/done
+DESC_TAIL = 306                                 # 描述符之后 4 个哨兵字
+IN_B, W_B, OUT_B, OUT_B_TAIL = 510, 770, 1290, 1292
+
+DESC_IN, DESC_W, DESC_OUT, DESC_K, DESC_R, DESC_DONE = (
+    DESC, DESC + 1, DESC + 2, DESC + 3, DESC + 4, DESC + 5)
+
+# 描述符里 C 应写进去的字段值（字节地址；K=260、R=2 是第二个 job 的形状）。
+EXPECT_DESC = {DESC_IN: 0x0001_07F8, DESC_W: 0x0001_0C08, DESC_OUT: 0x0001_1428,
+               DESC_K: 260, DESC_R: 2, DESC_DONE: 1}
+
+# 第两个 job 的结果：行内点积 1×3+3×4+2×5 = 25；第二行 1×7+3×6+2×11 = 47。
+JOB_B_RESULT = (25, 47)
+JOB_A_RESULT = 10                                # 第一个 job 的输出，不能被重写覆盖
+
+# 哨兵字集合：低页别名位置（510/512/769/1000..1292 截到低 8 位会落进来）、
+# 两个 job 的尾部与描述符之后。它们的值互不相同，谁被踩了一眼就能认出来。
+SENTINEL_WORDS = (list(range(0, 12)) + list(range(73, 80)) + list(range(232, 240))
+                  + [254, 255] + list(range(DESC_TAIL, DESC_TAIL + 4))
+                  + list(range(OUT_B_TAIL, OUT_B_TAIL + 4)))
+
+# 超时上界：job B 有 ceil(260/4)=65 个 chunk、两行，约 650 条向量微操作，
+# 每条几拍；2 万拍是很宽的上界，实测 N 记在 DEVNOTES。
+JOB_CYCLE_CAP = 20000
+
+# 逐拍取样的字：done、job A 输出、job B 两个输出、应用可见结果与标志。
+# 顺序判据要靠它们：每次 done 置 1 的那一刻，对应输出必须已经齐了。
+WATCH = (DESC_DONE, JOB_A_OUT, OUT_B, OUT_B + 1, APP_Y0, APP_Y1, APP_DONE)
+W_DONE, W_A, W_B0, W_B1, W_Y0, W_Y1, W_APP = range(len(WATCH))
+
+
+async def _sample_dmem(dut, words, out, limit):
+    """逐拍把一组 dmem 字的当前值追加到 out（一个采样一行），最多 limit 行。
+
+    顺序判据要靠它：done 被写 1、软件清 0、硬件再写 1，三次都是 dmem 里的字，
+    终态只剩一个 1；只有逐拍取样才能证明中间那次 0 真的发生过。
+    用上限自然退出而不是 cancel：cancel 会让挂起的 await 抛 CancelledError，
+    cocotb 会为此报 FutureWarning，而这里本来就不需要中断。
+    """
+    while len(out) < limit:
+        out.append([read_dmem(dut, w) for w in words])
+        await run_cycles(dut, 1)
+
+
+def _fold(values):
+    """折叠相邻重复值，把逐拍取样变成「状态序列」。"""
+    return [v for i, v in enumerate(values) if i == 0 or v != values[i - 1]]
+
+
+async def _run_job_probe(dut, seed=None):
+    """载入 job_probe 镜像、开取样器、跑到应用完成，返回 (N, before, samples, 哨兵快照)。"""
+    await boot_bare(dut, prefix=JOB_PREFIX, seed=seed)
+    # 哨兵快照必须在开跑之前取：之后的断言是「一个都没被动过」。
+    pre = [read_dmem(dut, w) for w in SENTINEL_WORDS]
+    samples = []
+    cocotb.start_soon(_sample_dmem(dut, WATCH, samples, JOB_CYCLE_CAP))
+
+    def finished():
+        return read_dmem(dut, APP_DONE) == 1
+
+    n, before = await run_until(dut, finished, JOB_CYCLE_CAP)
+    return n, before, samples, pre
+
+
+@cocotb.test()
+async def test_job_reuse_descriptor(dut):
+    """C 自己填描述符 → 发 VSTART → 轮询 done → 重写同一描述符再跑第二个 job。
+
+    四条判据各自有独立的现象，不靠一个总开关断言：
+      1. done 的取样序列必须是 0→1→0→1：1 是硬件写的，中间那个 0 只有软件能写
+         （票面要求「软件把 done 清 0」可观察），最后一个 1 是第二个 job 的。
+      2. 第二个 job 的结果 [25, 47]：整条通路在旧 256 字边界之上，行步长是全宽 K=260。
+      3. 第一个 job 的输出仍是 10、两个 job 的哨兵一字未动：第二次提交没踩别人。
+      4. 描述符六个字段全是 C 写的值（含 14 位字节地址）：推送靠真正的描述符，
+         不是 RTL 里的固定值。
+    """
+    n, before, samples, pre = await _run_job_probe(dut)
+    assert before is False, f"第 {n - 1} 拍就已经完成（应用标志先于结果？）"
+    assert n <= JOB_CYCLE_CAP, f"N={n} 超过上界 {JOB_CYCLE_CAP}"
+    # 完成那一拍也要有采样：取样器与 run_until 在同一拍被唤醒，谁先排到不确定
+    samples.append([read_dmem(dut, w) for w in WATCH])
+    cocotb.log.info(f"两个 job 完成周期 N={n}（上界 {JOB_CYCLE_CAP}），采样 {len(samples)} 拍")
+
+    check_dmem(dut, EXPECT_DESC)
+
+    # 3. 架构结果
+    check_dmem(dut, {JOB_A_OUT: JOB_A_RESULT,
+                     OUT_B + 0: JOB_B_RESULT[0], OUT_B + 1: JOB_B_RESULT[1],
+                     APP_Y0: JOB_B_RESULT[0], APP_Y1: JOB_B_RESULT[1],
+                     APP_DONE: 1})
+    assert pre and len(set(pre)) == len(pre), f"哨兵初值不是互不相同的数据：{pre}"
+    post = [read_dmem(dut, w) for w in SENTINEL_WORDS]
+    clobbered = [(w, a, b) for w, a, b in zip(SENTINEL_WORDS, pre, post) if a != b]
+    assert not clobbered, f"哨兵被踩（字, 初值, 现值）：{clobbered}"
+
+    # 1. done 的取样序列：折叠相邻重复后必须是 0→1→0→1
+    assert _fold([s[W_DONE] for s in samples]) == [0, 1, 0, 1], (
+        f"done 序列 {_fold([s[W_DONE] for s in samples])}，预期 0→1→0→1")
+
+    # 2. 每次 done 置 1 的那一刻，对应输出已经齐了（硬件写序：先结果、后 done 写回）
+    rises = [i for i in range(1, len(samples))
+             if samples[i][W_DONE] == 1 and samples[i - 1][W_DONE] == 0]
+    assert len(rises) == 2, f"done 上升沿 {len(rises)} 次，预期 2 次"
+    assert samples[rises[0]][W_A] == JOB_A_RESULT, (
+        f"job A 的 done 置 1 时输出还是 {samples[rises[0]][W_A]}")
+    assert tuple(samples[rises[1]][W_B0:W_B1 + 1]) == JOB_B_RESULT, (
+        f"job B 的 done 置 1 时输出还是 {samples[rises[1]][W_B0:W_B1 + 1]}")
+
+    # 3. 应用层发布：done 变 1 之后才读结果，结果齐了才写应用标志
+    first_y = next(i for i, s in enumerate(samples) if s[W_Y0] or s[W_Y1])
+    first_app = next(i for i, s in enumerate(samples) if s[W_APP] == 1)
+    assert samples[first_y][W_DONE] == 1, "应用结果在第二个 job 的 done 之前就写了"
+    assert first_y <= first_app, f"应用标志（第 {first_app} 拍）先于结果（第 {first_y} 拍）"
+    assert (samples[first_app][W_Y0], samples[first_app][W_Y1]) == JOB_B_RESULT, (
+        f"应用标志发布时结果还是 {samples[first_app][W_Y0:W_Y1 + 1]}")
+
+    # 终态稳定
+    await run_cycles(dut, 20)
+    check_dmem(dut, EXPECT_DESC)
+
+
+@cocotb.test()
+async def test_job_descriptor_not_prefilled(dut):
+    """把描述符先写成垃圾，C 必须全部覆盖——证明跑的是 C 填的描述符。
+
+    与上一条的区别只在种子里：镜像里的描述符本来就是 0，读回 0 也能迁就到
+    「没人写过」。这里预先塞六个垃圾字（含一个非零 done），任何字段没被 C
+    重写就会原样留下来，一眼可见。
+    """
+    poison = {DESC + i: 0xBADD_0000 + i for i in range(6)}
+    poison[DESC_DONE] = 1              # 上一份 job 留下的 done：C 必须先清 0
+    n, before, samples, _ = await _run_job_probe(dut, seed=poison)
+    assert before is False, f"第 {n - 1} 拍就已经完成"
+    check_dmem(dut, EXPECT_DESC)
+    check_dmem(dut, {APP_DONE: 1, APP_Y0: JOB_B_RESULT[0], APP_Y1: JOB_B_RESULT[1]})
+    # 种子里的 1 → C 清 0 → job A 写 1 → C 清 0 → job B 写 1：五个状态一个不能少
+    samples.append([read_dmem(dut, DESC_DONE)])
+    folded = _fold([s[W_DONE] for s in samples])
+    assert folded == [1, 0, 1, 0, 1], (
+        f"种子里的 done=1 没被软件先清 0（或最后没被硬件写回 1）：{folded}")
+
+
 # 镜像符号（tb/hex/bare_probe.json，由 elf2img.py 从 ELF 里取，不手写地址）：
 #   low_word 0x10000  in_a 0x10004  in_b 0x10008  high_word 0x10400
 #   done_flag 0x10404  result 0x10408  bss_word 0x1040c（.bss 0x10404..0x10410）
@@ -120,3 +276,4 @@ async def test_high_word_not_aliased(dut):
     await boot_bare(dut, seed={BSS: BSS_GARBAGE, DONE: 0, RESULT: 0})
     await run_cycles(dut, CYCLE_CAP)
     check_dmem(dut, {LOW_WORD: LOW_INIT, HIGH_WORD: HIGH_FINAL})
+

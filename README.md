@@ -8,7 +8,7 @@
 ![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
 ![Simulation](https://img.shields.io/badge/simulation-Verilator%205.028-orange?style=flat-square)
 ![Verification](https://img.shields.io/badge/verification-cocotb%201.9.2-green?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-200%20passed-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-207%20passed-brightgreen?style=flat-square)
 ![Milestone](https://img.shields.io/badge/milestone-M3%20%2B%20tier%202%20complete-success?style=flat-square)
 
 LoomNPU is a compact, cycle-accurate RTL implementation of a RISC-V scalar core and a decoupled vector accelerator. The project is organized as a sequence of independently verifiable milestones:
@@ -51,7 +51,7 @@ The microarchitecture draws on the dispatch/execute separation and queue-based d
 | **s3** | Bare-metal C boot from `core_m3.sv` (16 KiB / 64 KiB, extended scalar ISA) | Complete | 2/2 tests |
 | **s3s** | Bare-metal boot with vectors and job controller stripped | Complete | 3/3 tests |
 
-All eight configurations build and pass independently with no skips. The full regression contains **205 tests** (200 scalar/vector/command-stream tests plus 5 bare-metal tests); the bare-metal image loader additionally runs 31 standalone checks.
+All eight configurations build and pass independently with no skips. The full regression contains **207 tests** (200 scalar/vector/command-stream tests plus 7 bare-metal tests); the bare-metal image loader additionally runs 42 standalone checks.
 
 ## Architecture
 
@@ -203,6 +203,20 @@ A cross-compiled RV32IM probe runs straight out of reset on s3 and s3s. First cy
 
 Image ranges, tool versions, and the white-list/reject fixtures are recorded in `DEVNOTES.md` and `docs/adr/0004-bare-metal-tiers.md`.
 
+### Descriptor submission from C (tier 3)
+
+`tb/bare/job_probe.c` does not get a pre-filled descriptor: C writes all six words itself, issues `VSTART`, polls the `done` word, clears it back to 0 in software, then rewrites the same descriptor for a second job with a different shape. Both jobs finish at **N = 2482** cycles on s3.
+
+| Step | Observed in `dmem` | Meaning |
+| --- | --- | --- |
+| job A (`K=4, R=1`) | `out = 10`, `done: 0→1` | C-filled descriptor drives the job controller |
+| software clear | `done: 1→0` | `done` is an ordinary data word, not a sticky hardware flag |
+| job B (`K=260, R=2`) | `out = 25, 47`, `done: 0→1` | Second job lives entirely above the old 256-word boundary |
+
+Job B's descriptor, inputs, two weight rows, and outputs all sit at word indices ≥300; its input starts at word 510, so the first 4-lane load straddles 511/512, and the row stride is the full `K=260`. Sentinels at every low-page alias position (510/512/769/1290 truncated to 8 bits) stay untouched. Reverting the row stride to the low 8 bits makes the second output `0` instead of `47`, so the assertion bites. The image auditor admits exactly one custom encoding — `VSTART`'s exact field pattern (`opcode 0x0B`, `funct3=100`, `rd=0`), any `rs1`/`imm` — and rejects everything else as a white-list violation.
+
+Address, pointer, and count fields inside the vector/job datapath now widen with `DMEM_IDX_W` (see `docs/adr/0005-descriptor-submit-widths.md`), so the same RTL keeps m3's 8-bit baseline while s3 covers all 64 KiB.
+
 ### Parameterized-tier dot-product comparison
 
 The same 16-element int32 dot-product kernel runs in m2s and m2 with identical input data and the same result address. Both produce **816** at `dmem[32]`.
@@ -275,7 +289,7 @@ make CORE=m1b    # 26 tests
 make CORE=m2     # 46 tests
 make CORE=m2s    # 35 tests
 make CORE=m3     # 56 tests
-make CORE=s3     # 2 bare-metal tests
+make CORE=s3     # 4 bare-metal tests
 make CORE=s3s    # 3 bare-metal tests (2 reused from s3 + custom-0 equivalence)
 ```
 
@@ -289,6 +303,7 @@ make CORE=m2  TESTCASE=test_dot16_vector
 make CORE=m3 TESTCASE=test_job_decouple
 make CORE=m3 TESTCASE=test_post_job_vec
 make CORE=s3 TESTCASE=test_bare_boot
+make CORE=s3 TESTCASE=test_job_reuse_descriptor
 make CORE=s3s TESTCASE=test_custom0_is_nop
 ```
 
@@ -296,7 +311,7 @@ The bare-metal toolchain is separate from the simulator:
 
 ```bash
 make -C tb/bare all     # cross-compile the probe and emit tb/hex/bare_probe.*.hex
-make -C tb/bare check   # 31 loader checks: ELF facts, three reject fixtures, image drift
+make -C tb/bare check   # 42 loader checks: ELF facts, four reject fixtures, image drift
 ```
 
 Each configuration uses an isolated `sim_build/<core>` directory, preventing stale Verilator binaries from contaminating cross-configuration comparisons.
@@ -327,7 +342,7 @@ tb/
   test_m2.py              46 decoupled vector backend tests
   test_m2s.py             35 scalar-only tier tests
   test_m3.py              56 command-stream tests
-  test_s3.py              2 bare-metal boot tests
+  test_s3.py              4 bare-metal boot + descriptor-submission tests
   test_s3s.py             3 scalar-only bare-metal tests (imports test_s3)
   bare/                   rv32im cross toolchain: probe.c, link.ld, elf2img.py, loader checks
   hex/                    hand-written programs plus the bare-metal images

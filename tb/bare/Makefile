@@ -1,4 +1,4 @@
-# 双档裸机 C 探针（票 01）：一个 ELF → imem/dmem 两份镜像 + 载入前检查。
+# 双档裸机 C 探针（票 01、票 02）：一个 ELF → imem/dmem 两份镜像 + 载入前检查。
 # 交叉工具链只在 WSL 里，所以从仓库根用 `make -C tb/bare all check` 调起来。
 #
 # 为什么映像由 elf2img.py 摆位而不是 `objcopy -O binary`：ELF 里 .text 与
@@ -20,19 +20,31 @@ CFLAGS  := -march=rv32im -mabi=ilp32 -mcmodel=medlow -fno-pic -fno-pie -no-pie \
            -fno-builtin -fno-asynchronous-unwind-tables -fno-unwind-tables
 LDLINK  := -T link.ld -Wl,--no-relax -Wl,--build-id=none   # link.ld 丢弃 .note*，别让 ld 为 build-id 发无谓警告
 OUT     := ../hex/bare_probe
+# 票 02：C 自己填描述符、发 VSTART、轮询 done。
+# 注意 OUT_JOB 这行不能把注释写在赋值后面：make 会砍掉注释但留下前面的空白，
+# 于是 $(OUT_JOB).json 变成 "...bare_job<空格>.json"，同一规则被当成两个目标
+# 各跑一遍，而报错只是一句不起眼的 "Nothing to be done"。
+OUT_JOB := ../hex/bare_job
 
-# 三份「必须被拒」的夹具。每一份都来自同一套工具链，只换一个变量：
+# 四份「必须被拒」的夹具。每一份都来自同一套工具链，只换一个变量：
 #   reject_range   —— 坏的链接脚本把 .text.hi 摆到 imem 之外；
 #   reject_div     —— 手写汇编里的 div，不在 s3/s3s 的标量 ISA 内；
-#   reject_compact —— 误用 -march=rv32imc，编译器真的产出压缩指令。
-REJECTS := reject_range.elf reject_div.elf reject_compact.elf
+#   reject_compact —— 误用 -march=rv32imc，编译器真的产出压缩指令；
+#   reject_custom  —— .word 发一个 funct3=101 的自定义操作，模拟「编码猜错」。
+REJECTS := reject_range.elf reject_div.elf reject_compact.elf reject_custom.elf
 
 .PHONY: all check dump clean
 
-all: $(OUT).json $(REJECTS)
+all: $(OUT).json $(OUT_JOB).json $(REJECTS)
 
 probe.elf: probe.c link.ld
 	$(CC) $(CFLAGS) $(LDLINK) -Wl,-Map=probe.map -o $@ probe.c
+
+job_probe.elf: job_probe.c job.ld
+	$(CC) $(CFLAGS) -T job.ld -Wl,--no-relax -Wl,-Map=job_probe.map -o $@ job_probe.c
+
+reject_custom.elf: reject_custom.S link.ld
+	$(CC) $(CFLAGS) $(LDLINK) -o $@ reject_custom.S
 
 reject_range.elf: probe.c bad_range.ld
 	$(CC) $(CFLAGS) -T bad_range.ld -Wl,--no-relax -o $@ probe.c
@@ -46,11 +58,19 @@ reject_compact.elf: probe.c link.ld
 $(OUT).json: probe.elf elf2img.py
 	$(PYTHON) elf2img.py probe.elf $(OUT)
 
+$(OUT_JOB).json: job_probe.elf elf2img.py
+	$(PYTHON) elf2img.py job_probe.elf $(OUT_JOB)
+
 check: all
 	$(PYTHON) test_loader.py
 
 dump: probe.elf
 	$(OBJDUMP) -d -M no-aliases $<
 
+dump-job: job_probe.elf
+	$(OBJDUMP) -d -M no-aliases $<
+
 clean:
-	rm -f probe.elf probe.map $(REJECTS) $(OUT).imem.hex $(OUT).dmem.hex $(OUT).json
+	rm -f probe.elf probe.map job_probe.elf job_probe.map $(REJECTS) \
+	      $(OUT).imem.hex $(OUT).dmem.hex $(OUT).json \
+	      $(OUT_JOB).imem.hex $(OUT_JOB).dmem.hex $(OUT_JOB).json

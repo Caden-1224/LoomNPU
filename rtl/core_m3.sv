@@ -84,16 +84,14 @@ module core_top #(
     input  logic rst
 );
 
-    // 向量/job 的字地址字段仍是 8bit（票 02 统一加宽），而 s3 的 dmem 索引是
-    // 14bit。这里显式零扩展，避免「窄索引」在 s3 里被当成位宽错误告警；
-    // ponytail: 票 02 把向量字段加宽后本函数退化成恒等映射，可以直接删掉。
-    // 最低档（m3）DMEM_IDX_W 正好 8，低位赋值不会截断。
-    function automatic logic [DMEM_IDX_W-1:0] vec_word_addr(input logic [7:0] w);
-        logic [DMEM_IDX_W-1:0] x;
-        x = '0;
-        x[7:0] = w;
-        return x;
-    endfunction
+    // 向量 / job 的字地址、计数与指针全部用 AW 位：AW 就是 dmem 的字索引导
+    // 宽度（m3 = 8，s3/s3s = 14）。票 01 时它们还是 8bit + 一层零扩展函数
+    // （vec_word_addr）；票 02 把字段真正加宽后，那个函数退化成恒等映射，
+    // 直接删掉——「加宽到与存储同宽」比「每处读都过一层转换」少一处撒谎点。
+    // 计数类（块数 / 块指针 / 行计数）也取 AW：dmem 最多 2**AW 字，一行最多
+    // 2**AW 个元素，K/4 的块数因此装得下；K 的 32bit 原值只留在 desc_k 里，
+    // 使用时按 [AW-1:0] 切片——切片越界说明软件给的 K 超出该档存储，属非法 job。
+    localparam int AW = DMEM_IDX_W;
 
     // ---- 架构状态（与 M0 同名同宽，测试缝不变）----------------------------
     // 32×32bit 寄存器堆。x0 不设特殊存储：复位清零后，所有写回都带
@@ -219,7 +217,7 @@ module core_top #(
         logic [2:0] vd;        // 目的向量寄存器号（低 3 位；VSE 无目的）
         logic [2:0] vs1;       // 第一源（VMAC/VXOR 使用）
         logic [2:0] vs2;       // 第二源；VSE 的存储数据源
-        logic [7:0] addr_word; // ID 级算好的 dmem 字索引（低 8 位）
+        logic [AW-1:0] addr_word; // dmem 字索引，与存储同宽（票 02 加宽）
     } vec_q_t;
 
     // ROB 条目：valid/done 区分「已压入」与「可退休」；result 是 128bit
@@ -276,7 +274,7 @@ module core_top #(
 
     logic [1:0]  jstate;
     logic        job_active;
-    logic [7:0]  desc_word;
+    logic [AW-1:0] desc_word;
     // 描述符数据寄存器故意不复位：与队列 / ROB 数组同理，只有 jstate=
     // J_FETCH 时才读取；复位后的第一次 VSTART 会把 6 个字全部覆盖。
     // fcnt 仍显式复位，保证上电后的取数从字 0 开始。
@@ -286,16 +284,15 @@ module core_top #(
     logic [2:0]  gen_step;  // 0..4：VXOR / VLE W / VLE x / VMAC / VRED
     // 行主序下 W[r][0] 的地址可递推为 w_base + r*K；只做 +=K，不建乘法器。
     // R 不必是 lane 数的倍数：lane 只并行行内归约，y 的输出始终逐字写。
-    // row_cnt 同时作为 y[r] 的行偏移。8bit 自然回绕，受 256 字 dmem 约束。
-    // ponytail: 计数器与指针都截到 8bit；天花板是 R/K 规模受存储容量约束。
-    // 升级路径：加宽指针并参数化 dmem（档位三），本票测试不跨 256 字边界。
-    logic [7:0]  row_cnt, w_row_ptr;
+    // row_cnt 同时作为 y[r] 的行偏移。宽度是 AW：行号与字索引同宽，y[r] 的
+    // 加法不会在低位截断；回绕仍存在，但只在软件给出超出存储的 R 时才会发生。
+    logic [AW-1:0] row_cnt, w_row_ptr;
     // K>4 时，每行拆成多个 4 元素块。acc 只在行首清零、跨块保持；
     // 权重与输入块指针每块 +=4，输入指针每行重新回到 desc_in_w。
-    logic [7:0]  chunk_cnt, w_chunk_ptr, x_chunk_ptr, chunks_minus1;
-    logic [7:0]  desc_in_w, desc_w_w, desc_out_w;
+    logic [AW-1:0] chunk_cnt, w_chunk_ptr, x_chunk_ptr, chunks_minus1;
+    logic [AW-1:0] desc_in_w, desc_w_w, desc_out_w;
     logic [31:0] desc_k, desc_r, desc_done;
-    logic [7:0]  desc_fetch_word;
+    logic [AW-1:0] desc_fetch_word;
     logic [31:0] desc_fetch_data;
 
     // ---- IF 级：取指 + PC 更新 --------------------------------------------
@@ -366,8 +363,8 @@ module core_top #(
     logic        id_is_vle, id_is_vse, id_is_vmac, id_is_vxor;
     logic [2:0]  id_vd;
     logic [2:0]  id_vs1, id_vs2;
-    logic [31:0] id_vec_addr;
-    logic [7:0]  id_vec_word;
+    logic [31:0]    id_vec_addr;
+    logic [AW-1:0]  id_vec_word;
     assign id_vd  = if_id.instr[9:7];
     assign id_vs1 = if_id.instr[17:15];
     assign id_vs2 = if_id.instr[22:20];
@@ -598,17 +595,17 @@ module core_top #(
     // 这里不能图省事共用 id_imm_i：S-type 的 [24:20] 是 rs2（向量源号），
     // 会混进 I-type 立即数的低位——字节地址低 2 位虽被忽略，vs≥4 时 rs2
     // 的高位会把字索引整个抬错。vse_basic 用 v4 就是为了卡死这条通路。
-    // 字索引 = 字节地址忽略低 2 位，取低 8 位（dmem 256 字，自然回绕；
-    // 测试不构造跨 256 字边界的向量访存）。
+    // 字索引 = 字节地址忽略低 2 位，取 AW 位（与 dmem 索引同宽；自然回绕，
+    // 越过存储末端的地址仍会回绕，那是软件越界，不是宽度问题）。
     // 为什么不在 EX 算：向量指令根本不进 EX（发射即 bubble），地址必须在
     // 发射沿之前算好、随条目压进队列。这也是下面 vec_addr_hazard 要对 rs1
     // 做全停顿的原因——EX 入口的 forwarding mux 接不到这个地址。
-    // 直接取和地址的 [9:2] 位：字索引 = 字节地址 >> 2，低 8 位即 dmem 索引，
-    // 不产生 32→8 的隐式截断（Verilator WIDTHTRUNC 会直接报错）。和地址
-    // 先落一条 wire：Verilator 不支持对括号表达式做位选。
+    // 直接取和地址的 [AW+1:2] 位：字索引 = 字节地址 >> 2，正好取到 dmem 索引
+    // 的全部有效位，不产生 32→AW 的隐式截断（Verilator WIDTHTRUNC 会直接报错）。
+    // 和地址先落一条 wire：Verilator 不支持对括号表达式做位选。
     // VSTART 复用 I-type 地址公式；id_rs1_v 已含 MEM/WB→ID 旁路。
     assign id_vec_addr = id_rs1_v + (id_is_vse ? id_imm_s : id_imm_i);
-    assign id_vec_word = id_vec_addr[9:2];
+    assign id_vec_word = id_vec_addr[AW+1:2];
 
     // ---- hazard 检测：只剩 load-use ---------------------------------------
     // 检测原则：只比较「本条指令实际用到的源」（id_uses_rs1/rs2），rd==0
@@ -661,7 +658,7 @@ module core_top #(
     // 写是同一个 always_ff 里三段顺序 if，靠「后写覆盖先写」定语义；合成
     // 成一个写口时必须把这层顺序显式编码成优先级，否则 done 写会被丢。
     logic        vec_dmem_we;
-    logic [7:0]  vec_dmem_waddr;   // ponytail: 8bit 与队列字段同宽，票 02 加宽
+    logic [AW-1:0] vec_dmem_waddr;  // 与队列 addr_word 同宽（票 02 加宽）
     logic [31:0] vec_dmem_wdata;
     logic        vec_done_we, vec_vred_we, vec_vse_we;
 
@@ -784,8 +781,8 @@ module core_top #(
 
     // 描述符取数的两级组合路径：先算字地址，再从 dmem 读。放在块内而不是
     // 模块级，s3s 剥掉后端时这两条线才不会留下「读未驱动信号」的口子。
-    assign desc_fetch_word = desc_word + {5'd0, fcnt};
-    assign desc_fetch_data = dmem[vec_word_addr(desc_fetch_word)];
+    assign desc_fetch_word = desc_word + {{(AW-3){1'b0}}, fcnt};
+    assign desc_fetch_data = dmem[desc_fetch_word];
 
     // 记分板命中：要用的 vreg 还有未退休写。按 op 查不同的位——
     //   VLE：查目的 vd（RAW 读旧值与 WAW 都由这一位挡住——单后端按序完成
@@ -892,7 +889,7 @@ module core_top #(
     logic        be_active;    // 本拍后端在动（启动拍或 RUN 拍）
     logic        be_head_store;
     logic [1:0]  be_lane;
-    logic [7:0]  be_word;
+    logic [AW-1:0] be_word;
     logic [31:0] be_lane_rdata;
     logic [127:0] be_vd_val, be_vs1_val, be_vs2_val;
     logic [31:0] be_mul_a, be_mul_b, be_mul_prod;
@@ -938,9 +935,10 @@ module core_top #(
 
     // 本拍处理哪个 lane：IDLE 的启动拍固定 lane 0，RUN 拍是 lane_cnt。
     assign be_lane = (bstate == B_IDLE) ? 2'd0 : lane_cnt;
-    // 字索引加法自然回绕：addr_word 8bit + lane 2bit，结果宽度 8bit。
-    assign be_word = q[0].addr_word + {6'd0, be_lane};
-    assign be_lane_rdata = dmem[vec_word_addr(be_word)];
+    // 字索引加法：addr_word 与 dmem 索引同宽（AW），lane 显式零扩展到同宽。
+    // 结果回绕仍存在，但只在基址 + 3 越过 dmem 末端时发生（软件越界）。
+    assign be_word = q[0].addr_word + {{(AW-2){1'b0}}, be_lane};
+    assign be_lane_rdata = dmem[be_word];
 
     // 向量源操作数：执行时读 vregs（不在发射时快照）。正确性由「队列按序 +
     // ROB 按序退休 + 发射时记分板查源」保证——源 vreg 若有未退休写，发射
@@ -1027,7 +1025,7 @@ module core_top #(
         fsm_q_push.vd        = 3'd3;
         fsm_q_push.vs1       = 3'd3;
         fsm_q_push.vs2       = 3'd3;
-        fsm_q_push.addr_word = 8'd0;
+        fsm_q_push.addr_word = '0;
         case (gen_step)
             3'd0: ;  // VXOR v3,v3,v3
             3'd1: begin  // VLE v1, W
@@ -1155,7 +1153,9 @@ module core_top #(
     assign vec_vred_we = be_complete && (q[0].op == OP_VRED);
     assign vec_vse_we  = be_active && be_head_store;
     assign vec_dmem_we = vec_done_we || vec_vred_we || vec_vse_we;
-    assign vec_dmem_waddr = vec_done_we ? (desc_word + 8'd5) :
+    // done 字段固定在描述符第 6 个字：字下标 5（0 基），不是字节
+    // 偏移 6。写回地址只加字索引，不参与字节寻址。
+    assign vec_dmem_waddr = vec_done_we ? (desc_word + AW'(5)) :
                             vec_vred_we ? q[0].addr_word : be_word;
     assign vec_dmem_wdata = vec_done_we ? 32'd1 :
                             vec_vred_we ? work_next[31:0] :
@@ -1169,7 +1169,7 @@ module core_top #(
             assign id_vstart_stall = 1'b0;
             assign id_mem_barrier  = 1'b0;
             assign vec_dmem_we     = 1'b0;
-            assign vec_dmem_waddr  = 8'd0;
+            assign vec_dmem_waddr  = '0;
             assign vec_dmem_wdata  = 32'd0;
             assign vec_done_we     = 1'b0;
             assign vec_vred_we     = 1'b0;
@@ -1221,7 +1221,7 @@ module core_top #(
             // g_vec 里按优先级合成）。与标量 SW 同拍互斥由双向 barrier 保证：
             // VSE 在飞时标量 SW 被钉在 ID，job 取数/done 写期间同样钉住。
             if (vec_dmem_we) begin
-                dmem[vec_word_addr(vec_dmem_waddr)] <= vec_dmem_wdata;
+                dmem[vec_dmem_waddr] <= vec_dmem_wdata;
             end
 
             // EX → EX/MEM。store data 用 EX 入口 forwarding 后的 ex_rs2_v：SW 的
@@ -1315,15 +1315,15 @@ module core_top #(
                     // 由第一次 J_FETCH 全量覆盖；jstate=J_IDLE 时不会读取旧内容。
                     jstate           <= J_IDLE;
                     job_active       <= 1'b0;
-                    desc_word        <= 8'd0;
+                    desc_word        <= '0;
                     fcnt             <= 3'd0;
                     gen_step         <= 3'd0;
-                    row_cnt          <= 8'd0;
-                    w_row_ptr        <= 8'd0;
-                    chunk_cnt        <= 8'd0;
-                    w_chunk_ptr      <= 8'd0;
-                    x_chunk_ptr      <= 8'd0;
-                    chunks_minus1    <= 8'd0;
+                    row_cnt          <= '0;
+                    w_row_ptr        <= '0;
+                    chunk_cnt        <= '0;
+                    w_chunk_ptr      <= '0;
+                    x_chunk_ptr      <= '0;
+                    chunks_minus1    <= '0;
                 end else begin
                 // ---- M2 向量后端：队列 / 记分板 / ROB / FSM 的沿更新 ----------
                 // 退休：ROB 队头 done → 写 vregs、清记分板位（清位经
@@ -1357,9 +1357,9 @@ module core_top #(
                     case (jstate)
                         J_FETCH: begin
                             case (fcnt)
-                                3'd0: desc_in_w  <= desc_fetch_data[9:2];
-                                3'd1: desc_w_w   <= desc_fetch_data[9:2];
-                                3'd2: desc_out_w <= desc_fetch_data[9:2];
+                                3'd0: desc_in_w  <= desc_fetch_data[AW+1:2];
+                                3'd1: desc_w_w   <= desc_fetch_data[AW+1:2];
+                                3'd2: desc_out_w <= desc_fetch_data[AW+1:2];
                                 3'd3: desc_k     <= desc_fetch_data;
                                 3'd4: desc_r     <= desc_fetch_data;
                                 3'd5: desc_done  <= desc_fetch_data;
@@ -1372,12 +1372,14 @@ module core_top #(
                                 // 生成器状态，不依赖复位值，多 job 才不会串状态。
                                 jstate <= (desc_r != 32'd0) ? J_GEN : J_FLAG;
                                 gen_step <= 3'd0;
-                                row_cnt  <= 8'd0;
+                                row_cnt  <= '0;
                                 w_row_ptr <= desc_w_w;
                                 // K>>2 是块数；FETCH 末沿锁存块数−1，GEN 不再
                                 // 做除法/移位。K>=4 且为 4 的倍数，减 1 不下溢。
-                                chunks_minus1 <= desc_k[9:2] - 8'd1;
-                                chunk_cnt   <= 8'd0;
+                                // 切片取 AW 位：K=260 的 65 块、K=16384 的 4096 块
+                                // 都装得下，不再有「K/4 截到 8bit」的天花板。
+                                chunks_minus1 <= desc_k[AW+1:2] - AW'(1);
+                                chunk_cnt   <= '0;
                                 w_chunk_ptr <= desc_w_w;
                                 x_chunk_ptr <= desc_in_w;
                             end
@@ -1391,24 +1393,26 @@ module core_top #(
                                         if (chunk_cnt == chunks_minus1) begin
                                             gen_step <= 3'd4;
                                         end else begin
-                                            chunk_cnt   <= chunk_cnt + 8'd1;
-                                            w_chunk_ptr <= w_chunk_ptr + 8'd4;
-                                            x_chunk_ptr <= x_chunk_ptr + 8'd4;
+                                            chunk_cnt   <= chunk_cnt + AW'(1);
+                                            w_chunk_ptr <= w_chunk_ptr + AW'(4);
+                                            x_chunk_ptr <= x_chunk_ptr + AW'(4);
                                             gen_step    <= 3'd1;
                                         end
                                     end
                                     3'd4: begin  // VRED：推进到下一行或结束
                                         // 比较 R−1 而不是 row_cnt+1==R：最后一行
-                                        // 不会多做一次 8bit 加法，也不会把回绕误当进位。
-                                        // R 的有效范围与 256 字存储一致，截低 8bit。
-                                        if (row_cnt == (desc_r[7:0] - 8'd1)) begin
+                                        // 不会多做一次加法，也不会把回绕误当进位。
+                                        // R 与行步长都按 AW 切片：行步长必须是完整的 K
+                                        // （K=260 截到 8bit 会变成 4，第二行就读错权重行），
+                                        // 这是票 02 的核心判据。
+                                        if (row_cnt == (desc_r[AW-1:0] - AW'(1))) begin
                                             jstate <= J_FLAG;
                                         end else begin
-                                            row_cnt   <= row_cnt + 8'd1;
-                                            w_row_ptr <= w_row_ptr + desc_k[7:0];
+                                            row_cnt   <= row_cnt + AW'(1);
+                                            w_row_ptr <= w_row_ptr + desc_k[AW-1:0];
                                             gen_step  <= 3'd0;
-                                            chunk_cnt   <= 8'd0;
-                                            w_chunk_ptr <= w_row_ptr + desc_k[7:0];
+                                            chunk_cnt   <= '0;
+                                            w_chunk_ptr <= w_row_ptr + desc_k[AW-1:0];
                                             x_chunk_ptr <= desc_in_w;
                                         end
                                     end

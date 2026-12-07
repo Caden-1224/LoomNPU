@@ -8,7 +8,7 @@
 ![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
 ![仿真](https://img.shields.io/badge/simulation-Verilator%205.028-orange?style=flat-square)
 ![验证](https://img.shields.io/badge/verification-cocotb%201.9.2-green?style=flat-square)
-![测试](https://img.shields.io/badge/tests-200%20passed-brightgreen?style=flat-square)
+![测试](https://img.shields.io/badge/tests-207%20passed-brightgreen?style=flat-square)
 ![里程碑](https://img.shields.io/badge/milestone-M3%20%2B%20档位二%20complete-success?style=flat-square)
 
 LoomNPU 是一个紧凑、周期精确的 RTL 实现，包含 RISC-V 标量核与解耦向量加速器。项目按一组可独立验证的里程碑逐步推进：
@@ -48,10 +48,10 @@ LoomNPU 是一个紧凑、周期精确的 RTL 实现，包含 RISC-V 标量核�
 | **M2** | 解耦向量后端 | 已完成 | 46/46 |
 | **m2s** | 由 `core_m2.sv` 生成的纯标量档 | 已完成 | 35/35 |
 | **M3** | 描述符驱动的命令流执行 | 已完成 | 56/56 |
-| **s3** | 由 `core_m3.sv` 生成的裸机档（16 KiB / 64 KiB、扩展标量 ISA） | 已完成 | 2/2 |
+| **s3** | 由 `core_m3.sv` 生成的裸机档（16 KiB / 64 KiB、扩展标量 ISA） | 已完成 | 4/4 |
 | **s3s** | 剥离向量与 job 控制器的裸机档 | 已完成 | 3/3 |
 
-八种配置均独立构建并通过全部测试，无 skip。完整回归共 **205 项测试**（200 项标量 / 向量 / 命令流测试加 5 项裸机测试）；裸机映像装载器另有 31 项独立检查。
+八种配置均独立构建并通过全部测试，无 skip。完整回归共 **207 项测试**（200 项标量 / 向量 / 命令流测试加 7 项裸机测试）；裸机映像装载器另有 42 项独立检查。
 
 ## 体系结构
 
@@ -216,6 +216,20 @@ M1b 相对 M1a 消除了 **14 个实测终点前停顿气泡**。M1a 周期数�
 
 映像区间、工具版本与白名单 / 拒绝夹具记录在 `DEVNOTES.md` 与 `docs/adr/0004-bare-metal-tiers.md`。
 
+### C 提交描述符（档位三）
+
+`tb/bare/job_probe.c` 拿到的描述符是空的：六个字全由 C 自己写，随后发 `VSTART`、轮询 `done`、由软件把 `done` 清回 0，再用同一个描述符地址改写全部字段跑第二个形状不同的 job。两个 job 在 s3 上共用 **N = 2482** 拍完成。
+
+| 步骤 | 在 `dmem` 观察到的 | 含义 |
+| --- | --- | --- |
+| job A（`K=4, R=1`） | `out = 10`，`done: 0→1` | C 填的描述符真的驱动了 job 控制器 |
+| 软件清 0 | `done: 1→0` | `done` 是普通数据字，不是硬件粘性标志 |
+| job B（`K=260, R=2`） | `out = 25, 47`，`done: 0→1` | 第二个 job 整条通路在旧 256 字边界之上 |
+
+第二个 job 的描述符、输入、两行权重与输出都在区内字索引 300 以上；输入起点是字 510，首个 4-lane load 横跨 511/512，行步长是完整 `K=260`。所有低页别名位置（510/512/769/1290 截到低 8 位会落进去）的哨兵一字未动。把行步长改回低 8 位，第二行输出会由 `47` 变成 `0`，断言随即失败。映像审计只放行一种自定义编码——`VSTART` 的精确字段模式（`opcode 0x0B`、`funct3=100`、`rd=0`，`rs1`/`imm` 可变），其余一律按白名单外指令拒绝。
+
+向量 / job 数据流里的地址、指针与计数字段改为跟随 `DMEM_IDX_W` 加宽（见 [描述符提交与地址宽度决策](docs/adr/0005-descriptor-submit-widths.md)），因此同一份 RTL 既保持 m3 的 8 位基线，又让 s3 覆盖整片 64 KiB。
+
 完整周期表、微操作发射沿、停顿窗口与复现命令见：
 
 - [M1 周期对比](docs/m1-cycle-comparison.md)
@@ -275,7 +289,7 @@ make CORE=m1b    # 26 项测试
 make CORE=m2     # 46 项测试
 make CORE=m2s    # 35 项测试
 make CORE=m3     # 56 项测试
-make CORE=s3     # 2 项裸机测试
+make CORE=s3     # 4 项裸机测试
 make CORE=s3s    # 3 项裸机测试（复用 s3 两例 + custom-0 等价性）
 ```
 
@@ -296,7 +310,7 @@ make CORE=s3s TESTCASE=test_custom0_is_nop
 
 ```bash
 make -C tb/bare all     # 交叉编译探针，产出 tb/hex/bare_probe.*.hex
-make -C tb/bare check   # 31 项装载器检查：ELF 事实、三份拒绝夹具、映像防漂移
+make -C tb/bare check   # 42 项装载器检查：ELF 事实、四份拒绝夹具、映像防漂移
 ```
 
 每种配置使用独立的 `sim_build/<core>` 构建目录，避免旧 Verilator 二进制污染跨配置对比。
@@ -327,7 +341,7 @@ tb/
   test_m2.py              46 项解耦向量后端测试
   test_m2s.py             35 项纯标量档测试
   test_m3.py              56 项命令流测试
-  test_s3.py              2 项裸机启动测试
+  test_s3.py              4 项裸机启动 + 描述符提交测试
   test_s3s.py             3 项纯标量裸机测试（导入 test_s3）
   bare/                   rv32im 交叉工具链：probe.c、link.ld、elf2img.py、装载器检查
   hex/                    64 个手写程序及逐行汇编说明
@@ -368,6 +382,7 @@ GLOSSARY.md                硬件与项目术语表
 - [命令流体系结构决策](docs/adr/0002-command-stream-execution.md)
 - [参数化两档与 MUL 基线决策](docs/adr/0003-parameterized-tiers-mul-baseline.md)
 - [裸机两档决策](docs/adr/0004-bare-metal-tiers.md)
+- [描述符提交与地址宽度决策](docs/adr/0005-descriptor-submit-widths.md)
 
 ## 范围与限制
 

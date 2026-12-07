@@ -1016,3 +1016,31 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - `parameter logic EXT_ISA` + `-GEXT_ISA=1` 触发 WIDTHTRUNC（-G 传 32 位常量）；改 `parameter int`。
   - cocotb：同一用例内复载第二份夹具时写 imem 报 `scheduled during a read-only sync phase`，而 `Clock` 协程随用例结束被回收，第二例起时钟又抢 clk。定案：`boot_bare` 增加 `start_clock` 参数（复载时 False）并在写之前 `await ReadWrite()`。
   - `make CORE=` 分档共用 `sim_build` 会跑旧二进制；`SIM_BUILD := sim_build/$(CORE)` 已按档隔离，s3/s3s 各自全新构建。
+
+## 2026-12-07 · 票 02 C 提交并复用 M3 描述符（s3）
+
+- **里程碑**：`.scratch/s3-bare-metal-stack/issues/02-c-descriptor-submit-reuse.md`。裸机 C 自己填六字描述符、发 `VSTART`、轮询 `done`、软件把 `done` 清回 0，再用同一描述符地址改写全部字段跑第二个 job（`K=4,R=1` → `K=260,R=2`）。向量/job 数据流的地址与计数字段改为跟随 `DMEM_IDX_W` 加宽，`vec_word_addr()` 删除。
+- **实跑数据**（WSL Ubuntu 22.04；riscv64-linux-gnu-gcc 11.4.0、Verilator 5.028、cocotb 1.9.2、Python 3.10）：
+  - `make CORE=s3` → **TESTS=4 PASS=4 FAIL=0 SKIP=0**（原 2 例 + `test_job_reuse_descriptor` + `test_job_descriptor_not_prefilled`）；应用完成 **N=2482** 拍（上界 20000），第 2481 拍取样 `before=False`。
+  - 逐拍取样：`done` 折叠后为 **0→1→0→1**；两个上升沿对应输出已齐（job A `10`、job B `25,47`）；应用结果/标志的发布顺序为 `done=1` → 写 `y[0],y[1]` → 写 `app_done`。
+  - 哨兵：低页别名 12 字 + job A 尾部 7 字 + mid 8 字 + top 2 字 + 描述符后 4 字 + 输出后 4 字，跑完逐字不变（初值两两不同，非零）。
+  - **变异检验**：把行步长临时改回 `desc_k[7:0]`，`dmem[1291]` 由 `0x0000002f` 变 `0x00000000`，`[25,47]` 断言失败；恢复 `desc_k[AW-1:0]` 后转绿。
+  - `make -C tb/bare check` → **42** 项装载器用例全 PASS（原 31 + job 映像 11 项：入口 0、两次 VSTART、VSTART 字段模式、两次 VSTART 的 opcode 字段、描述符初值全 0、字 510/512/769、两行权重相距 260、低页哨兵、两份防漂移）。
+  - 全扫 8 档：**m0 15 / m1a 22 / m1b 26 / m2 46 / m2s 35 / m3 56 / s3 4 / s3s 3 = 207**，FAIL=0；m3 仿真时间仍为 **18380.06 ns**（与加宽前逐位相同，即周期未变）。
+  - Verilator `--lint-only -Wall`：m3（`-GIMEM_IDX_W=8 -GDMEM_IDX_W=8`）**5** 条、s3（12/14 + EXT_ISA）**5** 条、s3s（再加 VECTOR_EN=0）**58** 条（加宽前 56，多出的 2 条仍是被剥掉的向量/job 状态）。
+- **映像位形**（`tb/bare/job.ld`，字索引 = (地址-0x10000)/4）：哨兵 0..11；job A 输入 64..67、权重 68..71、输出 72、尾部 73..79；应用结果 100..102；mid 哨兵 232..239；top 哨兵 254..255；描述符 300..305；描述符后哨兵 306..309；job B 输入 510..769（`[0]=1,[2]=3,[259]=2`，首个 4-lane load 横跨 511/512）、权重 770..1289（行步长 260，`w_b[0]=3,w_b[2]=4,w_b[259]=5,w_b[260]=7,w_b[262]=6,w_b[519]=11`）、输出 1290..1291、尾部 1292..1295。dmem 镜像 1296 字；`__bss_start == __bss_end == 0x11440`（BSS 为空，启动清零循环直接跳过）。
+  - 指令直方图：addi×26 / lui×15 / sw×17 / lw×4 / bne×2 / jal×2 / bltu×1 / bgeu×1 / **vstart×2**。
+  - 关键反汇编：`0x2c lui a0,0x10` → `a0=0x10000`；`0x30 addi a5,a0,1200` → 描述符 `0x104b0`；`0x34 sw zero,20(a5)`（先清 done）；`0x74 .word 0x0005400b`（第一次 VSTART）；`0x84/0x88 lw a5,20(a4)` + `bne`（轮询每轮真读）；`0x94 sw zero,20(a5)`（软件清 done）；`0xd4 .word 0x0005400b`（第二次 VSTART，同一描述符地址）；`0xec lw a3,0(a4)`（done=1 之后才读结果）。
+- **实现方法**：
+  - RTL：在 `rtl/core_m3.sv` 里加 `localparam int AW = DMEM_IDX_W;`，`vec_q_t.addr_word`、`desc_word`、三个字段基址、`row_cnt`、`w_row_ptr`、`chunk_cnt`、`chunks_minus1` 等全部 `[AW-1:0]`；取指 `imem[pc[IMEM_IDX_W+1:2]]`、dmem 两个索引 `[DMEM_IDX_W+1:2]`；`desc_fetch_word = desc_word + AW'(fcnt)`、done 写回 `desc_word + AW'(5)`、块推进 `+ AW'(4)`。
+  - 装载器：`tb/bare/elf2img.py` 增 `VSTART_MASK=0x7FFF / VSTART_VALUE=0x400B`，只比对 opcode/funct3/rd，`rs1`/`imm` 可变；直方图把命中的字记作 `vstart`。`meta["symbols"]` 改为收录全部符号（原来按固定名单过滤，C 侧的 `desc/app_y/out_b` 根本不出现）。
+  - 工具链：`tb/bare/Makefile` 增 `job_probe.elf`（`-T job.ld` 不走 CFLAGS 里的 `-T link.ld`）与 `reject_custom.elf` 夹具；`dump-job` 目标。
+  - 仿真：`tb/test_s3.py` 增加逐拍取样器 `_sample_dmem` + `_fold`，用 `run_until` 等 `app_done`；断言分四组（描述符字段、架构结果/哨兵、done 状态序列、发布顺序），不用 job FSM / scoreboard。`test_s3s.py` 不导入这两例——s3s 上 `VSTART` 是 NOP，job 永远不完成，C 会一直轮询。
+- **踩坑与修复**：
+  - `OUT_JOB := ../hex/bare_job         # 注释`：make 砍掉注释却留下前面的空白，`$(OUT_JOB).json` 变成 `bare_job<空格>.json`，同一规则被当成两个目标各跑一遍，`make -n` 才看得出，单独跑那个目标则报一句无害的 `Nothing to be done`。注释改到独立行。
+  - 加宽时的窄字面量：`row_cnt + 8'd5`、`desc_word + 1'd1` 在 AW=14 下触发 WIDTHEXPAND/WIDTHTRUNC，s3 告警从 5 涨到两位数。定案：一律用尺寸转换 `AW'(n)`（`localparam int AW` 的常量尺寸转换，Verilator 认得），m3/s3 回到 5 条基线。
+  - objdump 对 `VSTART` 打的是 `.word` 而不是 `<unknown>`，按助记符白名单永远放行不了；判据必须落在编码字段上（`VSTART_MASK/VALUE`）。反过来说，`reject_custom.elf`（funct3 改 101）报的也是 `.word`，所以拒绝夹具断言必须查地址与「不在白名单」，不能只查助记符。
+  - cocotb 取样器与 `run_until` 在同一拍被唤醒，谁先排到不确定，导致最后一个样本停在 N-1（`first_app` 找不到 → `StopIteration` 被包装成 `RuntimeError: coroutine raised StopIteration`）。两处修复：取样次数上限代替 `task.cancel()`（取消挂起的 await 会报 FutureWarning），以及 run 结束后显式补一拍样本。
+  - 断言写错过一次：以为「应用结果在应用标志之前不该非零」，而 C 的写法本来就是先写 `y[0],y[1]` 再写 `app_done`。正确的顺序判据是 `done=1 → 读结果 → 写 y → 写标志`，改成按「第一个非零 y 的取样里 done 必须已是 1」判。
+- **文件哈希**（md5）：`rtl/core_m3.sv` `9956ab835b596ad559ff7fe52c898fde`、`tb/test_s3.py` `6d92b1bc536fa48a3339289a07504e68`、`tb/bare/elf2img.py` `ec52de729024a8ae4b07c5234bf38fd9`、`tb/bare/job_probe.c` `492df1b8149e3a7aca3ce5dd59bc583e`、`tb/bare/job.ld` `de14c593469427b5bcdd052d6cb22cd5`、`tb/bare/Makefile` `6fde7d4c8b2fc4798a0bddc460d19d82`、`tb/bare/test_loader.py` `6845cd8375762f46f85e57c002346a47`、`tb/hex/bare_job.imem.hex` `1ff9cd7c9d9b84c3e308edb48d96402c`、`tb/hex/bare_job.dmem.hex` `3ae0f5f5a775612407b4ce02cdf303d0`。
+- **文档**：新增 `docs/adr/0005-descriptor-submit-widths.md`；`docs/adr/0004-bare-metal-tiers.md` 的「8 位页内偏移」后果条目改写并更新 s3s 告警数；README / README.zh-CN 增「描述符提交」小节、测试计数 207、装载器 42 项。

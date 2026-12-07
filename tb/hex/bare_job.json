@@ -1,0 +1,47 @@
+{
+  "bss": null,
+  "dmem_words": 1296,
+  "elf": "job_probe.elf",
+  "entry": 0,
+  "full_dmem_words": 16384,
+  "full_imem_words": 4096,
+  "imem_words": 4096,
+  "mnemonics": {
+    "addi": 26,
+    "bgeu": 1,
+    "bltu": 1,
+    "bne": 2,
+    "jal": 2,
+    "lui": 15,
+    "lw": 4,
+    "sw": 17,
+    "vstart": 2
+  },
+  "stack": {
+    "bottom": 129792,
+    "top": 130816
+  },
+  "symbols": {
+    "__bss_end": 70720,
+    "__bss_start": 70720,
+    "__stack_bottom": 129792,
+    "__stack_top": 130816,
+    "_entry": 0,
+    "alias_lo": 65536,
+    "alias_mid": 66464,
+    "alias_top": 66552,
+    "app_done": 65944,
+    "app_y": 65936,
+    "c_start": 12,
+    "desc": 66736,
+    "desc_tail": 66760,
+    "in_a": 65792,
+    "in_b": 67576,
+    "out_a": 65824,
+    "out_b": 70696,
+    "tail_a": 65828,
+    "tail_b": 70704,
+    "w_a": 65808,
+    "w_b": 68616
+  }
+}

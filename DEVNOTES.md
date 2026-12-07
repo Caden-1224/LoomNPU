@@ -791,7 +791,7 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
 
 ### 里程碑
 
-档位二闭环完成：新增公开周期对比文档与 ADR-0003，补回公开仓库缺失的 ADR-0001，GLOSSARY / 中英 README / LoomNPU.md 回写实测数据；六档 clean 回归、编码核对、冻结测试 AST 与公开仓库审计通过。公开提交 `414efc9`（main，未推送）。本票零 RTL 功能改动、零新测试；审查后修复 generate 声明作用域、注释清洁度、`mul_store` 周期口径与 VCD 归因表述。
+档位二闭环完成：新增公开周期对比文档与 ADR-0003，补回公开仓库缺失的 ADR-0001，GLOSSARY / 中英 README / LoomNPU.md 回写实测数据；六档 clean 回归、编码核对、冻结测试 AST 与公开仓库审计通过。公开提交 `414efc9`（main）；2026-12-07 用户确认后推送 `origin/main`，远端核验 SHA 一致。本票零 RTL 功能改动、零新测试；审查后修复 generate 声明作用域、注释清洁度、`mul_store` 周期口径与 VCD 归因表述。
 
 ### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
 

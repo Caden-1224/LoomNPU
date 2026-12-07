@@ -317,7 +317,7 @@ def _golden_dot(x, w, k):
     return sum(x[i] * w[i] for i in range(k))
 
 
-def _ops_symbols(prefix):
+def _symbols(prefix):
     """从 ELF 符号表取缓冲区地址，换成 dmem 字索引。"""
     with open(os.path.join(HEX_DIR, prefix + ".json"), encoding="utf-8") as f:
         meta = json.load(f)
@@ -326,7 +326,7 @@ def _ops_symbols(prefix):
 
 async def _check_int8_ops(dut, prefix):
     """载入一份算子映像、预置输入与权重、跑到应用完成，逐条核对。"""
-    sym = _ops_symbols(prefix)
+    sym = _symbols(prefix)
     golden_dot = _golden_dot(OPS_X, OPS_W5, 5)
     golden_mv = [_golden_dot(OPS_X, row, 5) for row in OPS_WMV]
     golden_dot4 = _golden_dot(OPS_X, OPS_W5, 4)
@@ -426,3 +426,84 @@ async def _check_isa_update(dut, prefix):
 async def test_isa_extended_decode(dut):
     """s3：andi / slli / bge 在向量档译码路径上的语义与依赖。"""
     await _check_isa_update(dut, ISA_PREFIX)
+
+
+# 票 04 定向验收：最小二维卷积（单通道 / 单核 / stride=1 / valid / 互相关）。
+CONV_PREFIX_VEC = "bare_conv_s3"
+CONV_PREFIX_SCALAR = "bare_conv_s3s"
+CONV_CAP = 3000                    # 4 个窗口 × 一次 dot 的量级，实测记在 DEVNOTES
+CONV_KPAD = 8                      # 核 2×3 = 6 个元素，物理 8 字
+CONV_IN = [[1, 2, 3, 4],
+           [0, -1, 2, 1],
+           [3, 1, 0, -2]]
+CONV_KERN = [[1, -2, 3],
+             [4, 0, -1]]
+EXPECT_CONV = [[4, 3], [20, 4]]    # 票面给定的 2×2 输出
+
+
+def _golden_conv(inp, kern):
+    """按二维索引直接取窗口算互相关：不调用目标 dot，也不复用其取窗代码。
+
+    权重原序（不翻转）——误翻转核会让 (0,1) 由 3 变别的值；行列互换会让输出
+    形状变成 3×2 而不是 2×2。
+    """
+    ih, iw = len(inp), len(inp[0])
+    kh, kw = len(kern), len(kern[0])
+    oh, ow = ih - kh + 1, iw - kw + 1
+    assert oh > 0 and ow > 0, "至少要有一个合法窗口"
+    return [[sum(inp[r + kr][c + kc] * kern[kr][kc]
+                 for kr in range(kh) for kc in range(kw))
+             for c in range(ow)] for r in range(oh)]
+
+
+async def _check_int8_conv(dut, prefix):
+    sym = _symbols(prefix)
+    golden = _golden_conv(CONV_IN, CONV_KERN)
+    assert golden == EXPECT_CONV, f"宿主 golden 与票面不一致：{golden}"
+    flat = [v for row in golden for v in row]
+
+    # 种子：只写输入与核（核尾部两个字显式写 0，证明「补零是调用方契约」）。
+    seed = {}
+    for i, v in enumerate(v for row in CONV_IN for v in row):
+        seed[sym["conv_in"] + i] = v & 0xFFFFFFFF
+    for i in range(CONV_KPAD):
+        seed[sym["conv_kern"] + i] = (CONV_KERN[i // 3][i % 3] & 0xFFFFFFFF
+                                      if i < 6 else 0)
+
+    await boot_bare(dut, prefix=prefix, seed=seed)
+    pre = {w: read_dmem(dut, w) for w in seed}
+
+    def finished():
+        return read_dmem(dut, sym["conv_app_done"]) == 1
+
+    n, before = await run_until(dut, finished, CONV_CAP)
+    assert before is False, f"{prefix}: 第 {n - 1} 拍就已经完成"
+    cocotb.log.info(f"{prefix}: int8 卷积完成 N={n}（上界 {CONV_CAP}）")
+
+    # 结果：哨兵 / out[0][0..1] / out[1][0..1] / 哨兵（行主序，输出行宽 ow=2）。
+    expected = {sym["conv_out"] + 1 + i: v & 0xFFFFFFFF for i, v in enumerate(flat)}
+    expected[sym["conv_out"]] = 0xC0DE1001
+    expected[sym["conv_out"] + 5] = 0xC0DE1002
+    expected[sym["conv_app_done"]] = 1
+    check_dmem(dut, expected)
+
+    # 窗口缓冲区：只剩最后一个窗口（输入右下 2×3）+ 被清 0 的尾部。第四个窗口
+    # 若没清 0 就会留着前一个窗口的元素（镜像初值是哨兵，一眼能看出）。
+    last_win = [CONV_IN[1 + kr][1 + kc] & 0xFFFFFFFF for kr in range(2) for kc in range(3)]
+    check_dmem(dut, {sym["conv_win"] + i: v for i, v in
+                     enumerate(last_win + [0, 0])})
+
+    # 应用标志之后、输入与核：一字未改。
+    check_dmem(dut, {sym["conv_app_pad"]: 0xC0DE2001, sym["conv_app_pad"] + 1: 0xC0DE2002})
+    changed = [(w, v, read_dmem(dut, w)) for w, v in pre.items() if read_dmem(dut, w) != v]
+    assert not changed, f"{prefix}: 输入/核被改写（字, 初值, 现值）：{changed}"
+
+    # 完成之后稳定。
+    await run_cycles(dut, 20)
+    check_dmem(dut, expected)
+
+
+@cocotb.test()
+async def test_int8_conv_vector(dut):
+    """s3：每个窗口一次描述符 job（VSTART），卷积本身在 C 里。"""
+    await _check_int8_conv(dut, CONV_PREFIX_VEC)

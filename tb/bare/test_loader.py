@@ -28,6 +28,8 @@ HEX = os.path.join(HERE, "..", "hex")
 OUT = os.path.join(HEX, "bare_probe")
 JOB = os.path.join(HEX, "bare_job")
 OPS = {"s3s": os.path.join(HEX, "bare_ops_s3s"), "s3": os.path.join(HEX, "bare_ops_s3")}
+CONV = {"s3s": os.path.join(HEX, "bare_conv_s3s"),
+        "s3": os.path.join(HEX, "bare_conv_s3")}
 ISA_ELF = os.path.join(HERE, "isa.elf")
 ISA = os.path.join(HEX, "bare_isa")
 OBJDUMP = elf2img.TOOL["objdump"]
@@ -193,6 +195,66 @@ def check_ops_images():
                       committed == fresh, f"{len(committed)} vs {len(fresh)} 字")
 
 
+# 票 04 的布局表：输入 3×4、核 2×3（物理 kpad 8 字）、复用窗口缓冲、2×2 输出。
+CONV_WORDS = {"conv_in": (64, 12), "conv_kern": (80, 8), "conv_win": (88, 8),
+              "conv_out": (100, 6), "conv_app_done": (256, 1),
+              "conv_app_pad": (257, 2)}
+# 窗口缓冲区在镜像里放哨兵（程序每窗口先清 0）：这是「清 0 真的发生了」在
+# 载入前的见证——镜像若被改成 0，那条验收就退化成零比零。
+CONV_SENTINELS = [(0x10160 + 4 * i, 0xC0DE0001 + i) for i in range(8)] + [
+    (0x10190, 0xC0DE1001), (0x101A4, 0xC0DE1002),
+    (0x10404, 0xC0DE2001), (0x10408, 0xC0DE2002)]
+
+
+def check_conv_images():
+    """票 04 的两份映像（tb/bare/conv_probe.c + conv.ld，dot 实现分两版）。"""
+    for tier, suffix in (("s3s", "conv_scalar.elf"), ("s3", "conv_vec.elf")):
+        elf = os.path.join(HERE, suffix)
+        print(f"== 正向：{os.path.basename(elf)}（int8 卷积，{tier}）")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "bare_conv_" + tier)
+            meta = elf2img.build(elf, out)
+            imem = [int(l, 16) for l in open(out + ".imem.hex")]
+            dmem = [int(l, 16) for l in open(out + ".dmem.hex")]
+            hist = meta["mnemonics"]
+            syms = meta["symbols"]
+
+            check(f"[{tier}] 入口 = 0", meta["entry"] == 0, f"entry={meta['entry']:#x}")
+            for name, (word, size) in CONV_WORDS.items():
+                want = 0x10000 + 4 * word
+                check(f"[{tier}] {name} 在字 {word}（{size} 字）",
+                      syms.get(name) == want, f"{syms.get(name) and hex(syms[name])} != {want:#x}")
+                check(f"[{tier}] {name} 4 字节对齐", syms.get(name, 1) % 4 == 0)
+            spans = sorted((w, w + n, n) for w, n in CONV_WORDS.values())
+            overlap = [(a, b) for (a, b, _), (c, _, _) in zip(spans, spans[1:]) if b > c]
+            check(f"[{tier}] 六个缓冲区互不重叠", not overlap, f"{overlap}")
+
+            # 输入与权重镜像全 0（由仿真预置）；窗口哨兵与输出/标志哨兵在原位。
+            zero_words = [w for name in ("conv_in", "conv_kern") for w in range(*CONV_WORDS[name])]
+            check(f"[{tier}] 输入/权重镜像初值全 0（不烘数据）",
+                  all(dmem[w] == 0 for w in zero_words), f"{[dmem[w] for w in zero_words]}")
+            sent = [((addr - 0x10000) // 4, v) for addr, v in CONV_SENTINELS]
+            check(f"[{tier}] 哨兵值在原位", all(dmem[w] == v for w, v in sent),
+                  f"{[(w, hex(dmem[w]), hex(v)) for w, v in sent if dmem[w] != v]}")
+            check(f"[{tier}] 哨兵互不相同", len({v for _, v in sent}) == len(sent))
+            check(f"[{tier}] dmem 259 字", len(dmem) == 259, f"{len(dmem)}")
+            check(f"[{tier}] imem 整块 4096 字", len(imem) == meta["full_imem_words"],
+                  f"{len(imem)}")
+
+            if tier == "s3s":
+                check("[s3s] 有标量 mul", hist.get("mul", 0) >= 1, f"{hist}")
+                check("[s3s] 没有 VSTART", hist.get("vstart", 0) == 0, f"{hist}")
+            else:
+                # 一次调用对应一个窗口：直方图里 VSTART 的条数随窗口数而不是随输出数变。
+                check("[s3] 有 VSTART", hist.get("vstart", 0) >= 1, f"{hist}")
+                check("[s3] 没有标量 mul", hist.get("mul", 0) == 0, f"{hist}")
+
+            for sfx, fresh in ((".imem.hex", imem), (".dmem.hex", dmem)):
+                committed = [int(l, 16) for l in open(CONV[tier] + sfx)]
+                check(f"[{tier}] 提交的 bare_conv_{tier}{sfx} 与重编一致",
+                      committed == fresh, f"{len(committed)} vs {len(fresh)} 字")
+
+
 def check_isa_image():
     """票 03 定向验收的汇编映像（isa_probe.S）：只该用票 03 补的那三条指令。"""
     print("== 正向：isa.elf（andi/slli/bge 边角，纯汇编）")
@@ -275,6 +337,7 @@ def main():
 
     check_job_probe()
     check_ops_images()
+    check_conv_images()
     check_isa_image()
 
     print()

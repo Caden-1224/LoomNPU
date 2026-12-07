@@ -1,0 +1,46 @@
+{
+  "bss": null,
+  "dmem_words": 259,
+  "elf": "conv_scalar.elf",
+  "entry": 0,
+  "full_dmem_words": 16384,
+  "full_imem_words": 4096,
+  "imem_words": 4096,
+  "mnemonics": {
+    "add": 5,
+    "addi": 46,
+    "andi": 1,
+    "auipc": 1,
+    "beq": 2,
+    "bge": 2,
+    "bgeu": 1,
+    "bltu": 1,
+    "bne": 5,
+    "jal": 6,
+    "jalr": 2,
+    "lui": 8,
+    "lw": 4,
+    "mul": 1,
+    "slli": 3,
+    "sw": 17
+  },
+  "stack": {
+    "bottom": 129792,
+    "top": 130816
+  },
+  "symbols": {
+    "__bss_end": 66572,
+    "__bss_start": 66572,
+    "__stack_bottom": 129792,
+    "__stack_top": 130816,
+    "_entry": 0,
+    "c_start": 12,
+    "conv_app_done": 66560,
+    "conv_app_pad": 66564,
+    "conv_in": 65792,
+    "conv_kern": 65856,
+    "conv_out": 65936,
+    "conv_win": 65888,
+    "int8_matvec": 308
+  }
+}

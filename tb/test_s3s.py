@@ -17,9 +17,9 @@
 import cocotb
 
 from common import bare_word, boot_bare, read_dmem, run_until
-from test_s3 import (CYCLE_CAP, ISA_PREFIX, _check_int8_ops,  # noqa: F401
-                     _check_isa_update, OPS_PREFIX_SCALAR,
-                     test_bare_boot, test_high_word_not_aliased)
+from test_s3 import (CYCLE_CAP, CONV_PREFIX_SCALAR, ISA_PREFIX,  # noqa: F401
+                     _check_int8_conv, _check_int8_ops, _check_isa_update,
+                     OPS_PREFIX_SCALAR, test_bare_boot, test_high_word_not_aliased)
 
 # 探针的完成协议（见 tb/hex/custom0_vstart.hex）：
 #   lui/addi → a0 = 0x10400；lw a1,0(a0) 取描述符基址；addi a2,a0,12 后
@@ -71,3 +71,9 @@ async def test_int8_ops_scalar(dut):
 async def test_isa_extended_decode_scalar(dut):
     """s3s：同一份汇编映像在纯标量档上也给出同样的 andi/slli/bge 结果。"""
     await _check_isa_update(dut, ISA_PREFIX)
+
+
+@cocotb.test()
+async def test_int8_conv_scalar(dut):
+    """s3s：同一份卷积核链标量 dot（MUL），输出与 s3 逐位置相同。"""
+    await _check_int8_conv(dut, CONV_PREFIX_SCALAR)

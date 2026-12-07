@@ -1,0 +1,48 @@
+{
+  "bss": {
+    "end": 66596,
+    "section": ".bss",
+    "start": 66572
+  },
+  "dmem_words": 259,
+  "elf": "conv_vec.elf",
+  "entry": 0,
+  "full_dmem_words": 16384,
+  "full_imem_words": 4096,
+  "imem_words": 4096,
+  "mnemonics": {
+    "addi": 42,
+    "andi": 1,
+    "auipc": 1,
+    "beq": 2,
+    "bgeu": 1,
+    "bltu": 1,
+    "bne": 4,
+    "jal": 5,
+    "jalr": 2,
+    "lui": 9,
+    "lw": 3,
+    "sw": 22,
+    "vstart": 1
+  },
+  "stack": {
+    "bottom": 129792,
+    "top": 130816
+  },
+  "symbols": {
+    "__bss_end": 66596,
+    "__bss_start": 66572,
+    "__stack_bottom": 129792,
+    "__stack_top": 130816,
+    "_entry": 0,
+    "c_start": 12,
+    "conv_app_done": 66560,
+    "conv_app_pad": 66564,
+    "conv_in": 65792,
+    "conv_kern": 65856,
+    "conv_out": 65936,
+    "conv_win": 65888,
+    "desc": 66572,
+    "int8_matvec": 308
+  }
+}

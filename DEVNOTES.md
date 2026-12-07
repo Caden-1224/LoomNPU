@@ -1075,3 +1075,31 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - `tb/Makefile` 里 `MODULE = test_$(CORE)` 是强制的，临时 `MODULE=test_dbg` 不生效；调试用例只能临时并入 `test_s3.py`（用 `TESTCASE=` 选跑），用完还原。
 - **文件哈希**（md5）：`rtl/core_m3.sv` `020d48e0ddd9f2abd80d3b13697a2796`、`tb/test_s3.py` `b8d72c14e44a4bb4292bfda0bac4ff17`、`tb/test_s3s.py` `aaaa351be2466d0cb2ff1ca3e1c0b616`、`tb/bare/isa_probe.S` `95878b543397266761dbbc63e98b21aa`、`tb/hex/bare_isa.imem.hex` `d1fc0fc61d957f75ebef3f3d9da411c1`、`tb/bare/elf2img.py` `f8097bdcffe8659149a41faa979f6396`、`tb/bare/int8ops.h` `a5e9fb49109d899bdc678efb88c6a005`、`tb/bare/int8ops_scalar.c` `99e5293b8bc407ad2b494c143672d829`、`tb/bare/int8ops_vec.c` `a7a1a2bb13d09e9029c2be68ce33e02d`、`tb/bare/ops_probe.c` `d9baa6cb616f49731e5d3d49865f7f7a`、`tb/bare/ops.ld` `bf5cfdbc30805cca843aaaa17a241caa`、`tb/bare/Makefile` `b1fcb3d9a20a86f48046cf31110bc1ed`、`tb/bare/test_loader.py` `984832e5e4853996bf5736c9320029cb`、`tb/hex/bare_ops_s3.imem.hex` `7e28c625bb13ef410844456d2a6cc159`、`tb/hex/bare_ops_s3s.imem.hex` `39c55daa84f9ad9413bf00b579b2f089`、`tb/hex/bare_ops_s3.dmem.hex` = `tb/hex/bare_ops_s3s.dmem.hex` `0b4535f72950d7579d31b67645905546`。
 - **文档**：新增 `docs/adr/0006-instruction-allowlist.md`（白名单/译码/产物三者同源，含「删 blt」的决定）；README / README.zh-CN 增「int8 dot and matvec / int8 点积与矩阵乘」小节、回归计数 211、装载器 108 项；ADR-0006 的 Measured evidence 补入汇编边角夹具与 `$signed`→`$unsigned` 变异；`GLOSSARY.md` 增 int8 ops、kpad、指令白名单三条。
+
+## 2026-12-07 · 票 04 双档最小 int8 二维卷积（s3 / s3s）
+
+- **里程碑**：`.scratch/s3-bare-metal-stack/issues/04-int8-convolution.md`。同一份 C 卷积核 `tb/bare/conv_probe.c` 在两个档位各链一份 dot：`int8ops_scalar.c`（s3s）与 `int8ops_vec.c`（s3），布局表 `tb/bare/conv.ld`。单通道、单核、stride=1、valid、互相关（权重不翻转）。
+- **实跑数据**（WSL Ubuntu 22.04；riscv64-linux-gnu-gcc 11.4.0、Verilator 5.028、cocotb 1.9.2、Python 3.10）：
+  - `make CORE=s3` → **N=814** 拍、`TESTS=7 PASS=7`（仿真 65940.01 ns）；`make CORE=s3s` → **N=804** 拍、`TESTS=6 PASS=6`（16100.01 ns）。上界 3000。
+  - 定向结果：3×4 输入 `[[1,2,3,4],[0,-1,2,1],[3,1,0,-2]]` × 2×3 核 `[[1,-2,3],[4,0,-1]]` → 2×2 `[[4,3],[20,4]]`，逐字比对 `dmem[101..104]` = `4/3/20/4`。
+  - 窗口缓冲区末态：`conv_win` = `[-1,2,1,1,0,-2,0,0]`（最后一个窗口 + 清 0 的尾部），证明每窗口清 0 与取窗偏移都对。
+  - 全扫 8 档：**m0 15 / m1a 22 / m1b 26 / m2 46 / m2s 35 / m3 56 / s3 7 / s3s 6 = 213**，FAIL=0、SKIP=0；m3 仿真时间仍 **18380.06 ns**（本次未动 m3 前端与默认译码）。
+  - `make -C tb/bare check` → **154** 项装载器用例全 PASS（03 的 108 + conv 双档 23×2）。
+  - 变异检验（三条各被抓，全部恢复后转绿）：
+    1. 输出步长改 `iw`（`&out[r * iw + c]`）→ `AssertionError: dmem[103]=0x00000000, want 0x00000014`（票面点名的「误用输入行宽作输出步长」）。
+    2. 删掉窗口清 0 循环 → `AssertionError: dmem[94]=0xc0de0007, want 0x00000000`（哨兵留在尾部）。
+    3. 权重翻转成真卷积（`in[(r+kh-1-kr)*iw + (c+kw-1-kc)]`）→ `AssertionError: dmem[101]=0x0000000f, want 0x00000004`。
+- **映像位形**（`tb/bare/conv.ld`，字索引）：`conv_in` 64..75（12 字）、`conv_kern` 80..87（6 值 + 2 补齐字）、`conv_win` 88..95（kpad 8 字，镜像里 8 个不同哨兵）、`conv_out` 100..105（哨兵 / 4 个结果 / 哨兵）、`conv_app_done` 字 256、`conv_app_pad` 257..258。dmem 镜像 **259** 字、imem 整块 **4096** 字；两档 dmem 镜像逐字节相同（md5 `63987f76…`）。
+  - 指令直方图（scalar）：add×5 / addi×46 / andi×1 / auipc×1 / **beq×2** / bge×2 / bgeu×1 / bltu×1 / bne×5 / jal×6 / jalr×2 / lui×8 / lw×4 / mul×1 / slli×3 / sw×17；（vec）：addi×42 / andi×1 / auipc×1 / beq×2 / bgeu×1 / bltu×1 / bne×4 / jal×5 / jalr×2 / lui×9 / lw×3 / sw×22 / **vstart×1**。
+  - 关键反汇编（vec，`c_start`）：清 0 循环 `sw zero,0(a5)` 走到 `win+32`（8 字）；拷贝是两段 `lw a1,0(a3)` / `sw a1,0(a5)`（首行 3 字）+ `lw a3,0(a5)` / `sw a3,12(a4)`（次行 3 字）；调用前 `li a4,1`（R=1）、`li a3,6`（K=kh*kw）；返回后 `addi s3,s3,4` 每次只推进 4 字节（输出步长 = 1 字），列循环用 `beq s2,s4`（`s4 = ow = 2`）。编译器把清 0/拷贝放到循环体底部（loop rotation），顺序仍是「先清、再拷、再 dot」。
+- **实现方法**：
+  - C：`int8_conv2d(in, ih, iw, kern, kh, kw, win, out)` 里 `kpad=(k+3)&~3`、`oh=ih-kh+1`、`ow=iw-kw+1`；每个窗口先 `win[0..kpad-1]=0`、再按 `win[kr*kw+kc]` 拷窗口、再 `int8_matvec(win, kern, &out[r*ow+c], k, 1)`。没有为所有输出位置构造矩阵，也没有新描述符形状。
+  - 可观测性：窗口缓冲区在镜像里是哨兵而非零——否则「每窗口清 0」这条验收退化成零比零；`conv_out` 首尾哨兵用来抓输出步长/越界写。
+  - 测试：`tb/test_s3.py` 的 `_golden_conv` 直接按二维索引取窗口算 golden（不复用目标 dot 的取窗代码），并先断言 golden == `EXPECT_CONV = [[4,3],[20,4]]`；`_check_int8_conv(dut, prefix)` 从 `.json` 符号表换算 dmem 索引，seed 输入 12 字与核 8 字（尾部显式补 0，印证「调用方补零」契约），跑完再复查输入/核未被改写、20 拍后结果稳定。`tb/test_s3s.py` 只换 prefix 复用。
+  - 装载器：`check_conv_images()` 核符号地址=布局表、六块缓冲区不重叠、输入/核镜像全 0、8 个窗口哨兵与 4 个其它哨兵原位且互不相同、dmam 259 字、imem 4096 字、s3s 有 `mul` 无 `vstart` / s3 反之、两份 hex 与重编逐字一致。
+  - 白名单：没有新增指令（`beq` 自票 01 起就在 `ALLOWED` 与 RTL 译码里），`elf2img.py` 一行未改。
+- **踩坑与修复**：
+  - 变异脚本的备份必须放 Windows 可见路径：WSL 的 `/tmp` 与 git-bash 的 `/tmp` 不互通，`cp /tmp/conv.bak` 会失败；改用 `/mnt/c/Users/Caden/AppData/Local/Temp/conv.bak`，并在脚本尾部无条件还原（还原后 `grep -c` 确认 0 处残留，再 `make all` 让 hex 回到正确版本）。
+  - 变异 2 暴露「通不通过取决于清 0 是否真的落内存」：编译器不能证明 `win[6..7]` 无人读（`int8_matvec` 在另一个 TU），所以清 0 的尾部写保留了下来——这正是测试能看见它的前提。
+- **文件哈希**（md5）：`tb/bare/conv.ld` `bf9bbeba8e2baccc7a0f032eadbbebb5`、`tb/bare/conv_probe.c` `e9a77724c4a64eca888f3db0073f5566`、`tb/bare/conv_scalar.elf` `95df2c4b081aa9af2c4cdfeae3ae1a7e`、`tb/bare/conv_vec.elf` `c7196b1b2a77a1e4606e5fc2b74ebaec`、`tb/hex/bare_conv_s3s.imem.hex` `ae0bbcdbe13ba4b2a335b53cf39db75b`、`tb/hex/bare_conv_s3.imem.hex` `7ee3fbd23e3c9508f73aa8a9cb77989a`、`tb/hex/bare_conv_s3{s,}.dmem.hex` `63987f76ff62b9a8e0b831219a06b729`、`tb/hex/bare_conv_s3s.json` `e23f73fcde2a2bf714e1537dea34e9d0`、`tb/hex/bare_conv_s3.json` `3dcb00c6af94a5ec1988c94d7ef124a3`、`tb/bare/Makefile` `6bbd8dac7a5acf030814bf32adfdf502`、`tb/bare/test_loader.py` `cca375ce4c31aa6794211978bc3f1c8d`、`tb/test_s3.py` `60a21ea838f4ab3ffbd56b3e0fb423ce`、`tb/test_s3s.py` `317d2a1f822b40bf55b7d2e6e0c912ce`。
+- **文档**：README / README.zh-CN 增「int8 convolution / int8 二维卷积」小节（含 N=814/804、布局、三条变异），回归计数 211 → 213、装载器 108 → 154；ADR-0006 的 Measured evidence 补一句「票 04 未新增指令，只多出 `beq`（早已放行）」；`GLOSSARY.md` 增「互相关」「valid 窗口」两条。

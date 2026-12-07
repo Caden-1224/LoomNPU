@@ -8,7 +8,7 @@
 ![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
 ![Simulation](https://img.shields.io/badge/simulation-Verilator%205.028-orange?style=flat-square)
 ![Verification](https://img.shields.io/badge/verification-cocotb%201.9.2-green?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-211%20passed-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-213%20passed-brightgreen?style=flat-square)
 ![Milestone](https://img.shields.io/badge/milestone-M3%20%2B%20tier%202%20complete-success?style=flat-square)
 
 LoomNPU is a compact, cycle-accurate RTL implementation of a RISC-V scalar core and a decoupled vector accelerator. The project is organized as a sequence of independently verifiable milestones:
@@ -51,7 +51,7 @@ The microarchitecture draws on the dispatch/execute separation and queue-based d
 | **s3** | Bare-metal C boot from `core_m3.sv` (16 KiB / 64 KiB, extended scalar ISA) | Complete | 2/2 tests |
 | **s3s** | Bare-metal boot with vectors and job controller stripped | Complete | 3/3 tests |
 
-All eight configurations build and pass independently with no skips. The full regression contains **211 tests** (200 scalar/vector/command-stream tests plus 11 bare-metal tests); the bare-metal image loader additionally runs 108 standalone checks.
+All eight configurations build and pass independently with no skips. The full regression contains **213 tests** (200 scalar/vector/command-stream tests plus 13 bare-metal tests); the bare-metal image loader additionally runs 154 standalone checks.
 
 ## Architecture
 
@@ -238,6 +238,17 @@ The layout is pinned by `tb/bare/ops.ld` (word indices): `x` 64..71, `w5` 72..79
 
 To run this C, `core_m3` gained `andi`, `slli`, and `bge` under the `EXT_ISA` gate (array indexing and address scaling compile to them); m3's default tier keeps its decode and timing. The instruction white-list and the RTL decode are one table seen from two sides — see `docs/adr/0006-instruction-allowlist.md`. Their semantics are pinned separately, by hand-written assembly (`tb/bare/isa_probe.S`) that feeds edge values C will not generate: shift by 0 and 31, `INT32_MIN >= 0`, equal-implies-taken, and forwarded compare values into `bge`. Both tiers run that image and finish at **N = 54** with identical words 256..266.
 
+### int8 convolution (tier 3)
+
+`tb/bare/conv_probe.c` runs one small 2-D convolution on both tiers: a 3x4 input, a 2x3 kernel, single channel, stride 1, valid windows only. For every output position the C clears the reused `kpad`-word window buffer, copies that window in, and calls `int8_matvec(win, kern, &out[r*ow + c], kh*kw, 1)` — one dot per window, K = 6, no bias, no scaling, no activation, and no new hardware or descriptor shape. Weights keep their original order (cross-correlation, not flipped), and the output index uses the output row stride `ow` rather than the input width `iw`; the latter is the failure this probe exists to catch.
+
+| Tier | `dot` implementation | Result `[[4,3],[20,4]]` | Cycles |
+| --- | --- | --- | ---: |
+| s3s | `int8ops_scalar.c` (mul) | match, word by word | **N = 804** |
+| s3 | `int8ops_vec.c` (descriptor job) | match, word by word | **N = 814** |
+
+Word layout (`tb/bare/conv.ld`): input 64..75, kernel 80..87 (6 values + 2 padding words), reused window buffer 88..95, output 100..105 with a sentinel on each side, `app_done` at word 256, `app_pad` 257..258. The window buffer is seeded with eight distinct sentinels in the image, so "clear it before each window" is observable: after the run it must hold exactly the last window plus a zeroed tail (`[-1,2,1,1,0,-2,0,0]`). Three mutations were each caught by a distinct assertion: output stride `iw` instead of `ow` (`dmem[103]`), dropping the clear (`dmem[94] = 0xC0DE0007`), and flipping the weights to a true convolution (`dmem[101] = 15`, wanted `4`).
+
 ### Parameterized-tier dot-product comparison
 
 The same 16-element int32 dot-product kernel runs in m2s and m2 with identical input data and the same result address. Both produce **816** at `dmem[32]`.
@@ -332,7 +343,7 @@ The bare-metal toolchain is separate from the simulator:
 
 ```bash
 make -C tb/bare all     # cross-compile the probe and emit tb/hex/bare_probe.*.hex
-make -C tb/bare check   # 108 loader checks: ELF facts, reject fixtures, image drift
+make -C tb/bare check   # 154 loader checks: ELF facts, reject fixtures, image drift
 ```
 
 Each configuration uses an isolated `sim_build/<core>` directory, preventing stale Verilator binaries from contaminating cross-configuration comparisons.

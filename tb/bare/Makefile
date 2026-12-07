@@ -33,6 +33,9 @@ OUT_OPS_S3S := ../hex/bare_ops_s3s
 OUT_OPS_S3  := ../hex/bare_ops_s3
 # 票 03 定向验收：票 03 补的 andi/slli/bge 的语义与依赖（纯汇编，无 C 启动）。
 OUT_ISA     := ../hex/bare_isa
+# 票 04：同一份卷积核链两份 dot 实现（s3s 标量 / s3 描述符），布局见 conv.ld。
+OUT_CONV_S3S := ../hex/bare_conv_s3s
+OUT_CONV_S3  := ../hex/bare_conv_s3
 
 # 四份「必须被拒」的夹具。每一份都来自同一套工具链，只换一个变量：
 #   reject_range   —— 坏的链接脚本把 .text.hi 摆到 imem 之外；
@@ -44,7 +47,7 @@ REJECTS := reject_range.elf reject_div.elf reject_compact.elf reject_custom.elf
 .PHONY: all check dump clean
 
 all: $(OUT).json $(OUT_JOB).json $(OUT_OPS_S3S).json $(OUT_OPS_S3).json \
-     $(OUT_ISA).json $(REJECTS)
+     $(OUT_ISA).json $(OUT_CONV_S3S).json $(OUT_CONV_S3).json $(REJECTS)
 
 probe.elf: probe.c link.ld
 	$(CC) $(CFLAGS) $(LDLINK) -Wl,-Map=probe.map -o $@ probe.c
@@ -62,6 +65,14 @@ ops_vec.elf: ops_probe.c int8ops_vec.c int8ops.h ops.ld
 
 isa.elf: isa_probe.S link.ld
 	$(CC) $(CFLAGS) $(LDLINK) -Wl,-Map=isa.map -o $@ isa_probe.S
+
+conv_scalar.elf: conv_probe.c int8ops_scalar.c int8ops.h conv.ld
+	$(CC) $(CFLAGS) -T conv.ld -Wl,--no-relax -Wl,--build-id=none -Wl,-Map=conv_scalar.map -o $@ \
+	      conv_probe.c int8ops_scalar.c
+
+conv_vec.elf: conv_probe.c int8ops_vec.c int8ops.h conv.ld
+	$(CC) $(CFLAGS) -T conv.ld -Wl,--no-relax -Wl,--build-id=none -Wl,-Map=conv_vec.map -o $@ \
+	      conv_probe.c int8ops_vec.c
 
 reject_custom.elf: reject_custom.S link.ld
 	$(CC) $(CFLAGS) $(LDLINK) -o $@ reject_custom.S
@@ -90,6 +101,12 @@ $(OUT_OPS_S3).json: ops_vec.elf elf2img.py
 $(OUT_ISA).json: isa.elf elf2img.py
 	$(PYTHON) elf2img.py isa.elf $(OUT_ISA)
 
+$(OUT_CONV_S3S).json: conv_scalar.elf elf2img.py
+	$(PYTHON) elf2img.py conv_scalar.elf $(OUT_CONV_S3S)
+
+$(OUT_CONV_S3).json: conv_vec.elf elf2img.py
+	$(PYTHON) elf2img.py conv_vec.elf $(OUT_CONV_S3)
+
 check: all
 	$(PYTHON) test_loader.py
 
@@ -105,9 +122,12 @@ dump-ops: ops_vec.elf
 clean:
 	rm -f probe.elf probe.map job_probe.elf job_probe.map \
 	      ops_scalar.elf ops_scalar.map ops_vec.elf ops_vec.map $(REJECTS) \
-	      isa.elf isa.map \
+	      isa.elf isa.map conv_scalar.elf conv_scalar.map \
+	      conv_vec.elf conv_vec.map \
 	      $(OUT).imem.hex $(OUT).dmem.hex $(OUT).json \
 	      $(OUT_JOB).imem.hex $(OUT_JOB).dmem.hex $(OUT_JOB).json \
 	      $(OUT_OPS_S3S).imem.hex $(OUT_OPS_S3S).dmem.hex $(OUT_OPS_S3S).json \
 	      $(OUT_OPS_S3).imem.hex $(OUT_OPS_S3).dmem.hex $(OUT_OPS_S3).json \
-	      $(OUT_ISA).imem.hex $(OUT_ISA).dmem.hex $(OUT_ISA).json
+	      $(OUT_ISA).imem.hex $(OUT_ISA).dmem.hex $(OUT_ISA).json \
+	      $(OUT_CONV_S3S).imem.hex $(OUT_CONV_S3S).dmem.hex $(OUT_CONV_S3S).json \
+	      $(OUT_CONV_S3).imem.hex $(OUT_CONV_S3).dmem.hex $(OUT_CONV_S3).json

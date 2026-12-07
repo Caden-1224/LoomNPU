@@ -8,7 +8,7 @@
 ![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
 ![Simulation](https://img.shields.io/badge/simulation-Verilator%205.028-orange?style=flat-square)
 ![Verification](https://img.shields.io/badge/verification-cocotb%201.9.2-green?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-213%20passed-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-217%20passed-brightgreen?style=flat-square)
 ![Milestone](https://img.shields.io/badge/milestone-M3%20%2B%20tier%202%20complete-success?style=flat-square)
 
 LoomNPU is a compact, cycle-accurate RTL implementation of a RISC-V scalar core and a decoupled vector accelerator. The project is organized as a sequence of independently verifiable milestones:
@@ -249,6 +249,24 @@ To run this C, `core_m3` gained `andi`, `slli`, and `bge` under the `EXT_ISA` ga
 
 Word layout (`tb/bare/conv.ld`): input 64..75, kernel 80..87 (6 values + 2 padding words), reused window buffer 88..95, output 100..105 with a sentinel on each side, `app_done` at word 256, `app_pad` 257..258. The window buffer is seeded with eight distinct sentinels in the image, so "clear it before each window" is observable: after the run it must hold exactly the last window plus a zeroed tail (`[-1,2,1,1,0,-2,0,0]`). Three mutations were each caught by a distinct assertion: output stride `iw` instead of `ow` (`dmem[103]`), dropping the clear (`dmem[94] = 0xC0DE0007`), and flipping the weights to a true convolution (`dmem[101] = 15`, wanted `4`).
 
+### int8 MLP inference (tier 3)
+
+`tb/bare/mlp_probe.c` runs the whole `784 -> 16 -> 10` inference path that ticket 06 will reuse, on both tiers, through the same C code. The first layer is one `int8_matvec` call with `R=16, K=784`; the second is one with `R=10, K=16`. There is no fixture-only branch: the parameters live in the image at the same addresses the exported model will use, and `mlp_forward` takes them as pointers.
+
+Per-neuron quantization contract: `raw = sum(x*w)` (int32) -> `+bias` -> ReLU -> `>> shift[i]` (`shift` 0..31, from the image) -> saturate to 127 -> written to the hidden buffer. The hidden activation is written to dmem by the target code and then fed back in as the second layer's input pointer, so `dmem` shows the value the second layer actually consumed. The second layer adds its bias to the raw sums and takes `argmax`; ties keep the lowest class index and there is no softmax.
+
+| Tier | Layer-1 matvec | Layer-2 matvec | Logits / class | Cycles |
+| --- | --- | --- | --- | ---: |
+| s3s | `int8ops_scalar.c` (mul) | `int8ops_scalar.c` | match, word by word | **N = 127991** |
+| s3 | `int8ops_vec.c` (descriptor job) | `int8ops_vec.c` | match, word by word | **N = 58257** |
+
+The directed fixture makes four numbers load-bearing: input first item 7 and last item 3; row 0 first weight -2, row 3 first weight 2 and last weight -1; layer-1 biases `8, 2, 120, 0` with `shift = 1` for those rows. That yields layer-1 raw sums `[-14, 7, 140, 11]`, biased `[-6, 9, 260, 11]`, activations `[0, 4, 127, 5]` and 12 zeros:
+row 0 breaks if bias is added after ReLU (0 instead of -6), row 1 covers odd truncation, row 2 the 127 saturation, row 3 the long-row last item. Layer 2 gives class 2 and class 7 the same raw sum (131 and 127), so with biases 1 and 5 both logits are 132 and the class must be 2; re-running with class 7's bias at 6 makes only that logit 133 and the class must become 7 via the tie, not via a hard-coded index.
+
+Result layout (`tb/bare/mlp.ld`, fixed for tickets 06 and 07): input 64..847, `w1` 1024..13567, `b1` 13568..13583, `shift` 13584..13599, `w2` 13600..13759, `b2` 13760..13769; results `pre` 848, `l1_raw` 852..867, `l1_biased` 868..883, `hidden` 884..899, `l2_raw` 900..909, `logits` 910..919, `class` 920, `post` 921..922, `app_done` 926 (last write), `app_pad` 927..928. Four mutations were each caught on both tiers: ties taking the last index (`dmem[920] = 7`), unsigned argmax (`dmem[920] = 0` because logit[0] = -1 is huge unsigned), bias before ReLU (`dmem[868] = 8`, wanted `-6`), and dropping the saturation (`dmem[886] = 130`, wanted `127`).
+
+Ticket 05 needed three fixed-point instructions the core did not decode yet — `xori` (the branchless ReLU's `not`), `srai` and `sra` (the quantized right shift). They are added behind `EXT_ISA` like the ticket-03 ones and covered by the directed assembly fixture.
+
 ### Parameterized-tier dot-product comparison
 
 The same 16-element int32 dot-product kernel runs in m2s and m2 with identical input data and the same result address. Both produce **816** at `dmem[32]`.
@@ -343,7 +361,7 @@ The bare-metal toolchain is separate from the simulator:
 
 ```bash
 make -C tb/bare all     # cross-compile the probe and emit tb/hex/bare_probe.*.hex
-make -C tb/bare check   # 154 loader checks: ELF facts, reject fixtures, image drift
+make -C tb/bare check   # 259 loader checks: ELF facts, reject fixtures, image drift
 ```
 
 Each configuration uses an isolated `sim_build/<core>` directory, preventing stale Verilator binaries from contaminating cross-configuration comparisons.

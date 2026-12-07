@@ -18,8 +18,9 @@ import cocotb
 
 from common import bare_word, boot_bare, read_dmem, run_until
 from test_s3 import (CYCLE_CAP, CONV_PREFIX_SCALAR, ISA_PREFIX,  # noqa: F401
-                     _check_int8_conv, _check_int8_ops, _check_isa_update,
-                     OPS_PREFIX_SCALAR, test_bare_boot, test_high_word_not_aliased)
+                     MLP_PREFIX_SCALAR, _check_int8_conv, _check_int8_mlp,
+                     _check_int8_ops, _check_isa_update, OPS_PREFIX_SCALAR,
+                     test_bare_boot, test_high_word_not_aliased)
 
 # 探针的完成协议（见 tb/hex/custom0_vstart.hex）：
 #   lui/addi → a0 = 0x10400；lw a1,0(a0) 取描述符基址；addi a2,a0,12 后
@@ -77,3 +78,15 @@ async def test_isa_extended_decode_scalar(dut):
 async def test_int8_conv_scalar(dut):
     """s3s：同一份卷积核链标量 dot（MUL），输出与 s3 逐位置相同。"""
     await _check_int8_conv(dut, CONV_PREFIX_SCALAR)
+
+
+@cocotb.test()
+async def test_int8_mlp_scalar(dut):
+    """s3s：同一份推理逻辑链标量 dot，两层原始和与 logits 逐值相同。"""
+    await _check_int8_mlp(dut, MLP_PREFIX_SCALAR)
+
+
+@cocotb.test()
+async def test_int8_mlp_tie_scalar(dut):
+    """s3s：并列被打破后类别变 7——两档对同一组 logits 给出同一类别。"""
+    await _check_int8_mlp(dut, MLP_PREFIX_SCALAR, b2_class7=6)

@@ -389,7 +389,7 @@ async def test_int8_ops_vector(dut):
 # 票 03 定向验收：为编译器补的三条基础指令（andi / slli / bge）的语义与依赖。
 # 纯汇编映像（`tb/bare/isa_probe.S`），C 编译器不会自己生成这些边角值。
 ISA_PREFIX = "bare_isa"
-ISA_DONE = 266                     # 完成标志写在 dmem 字 266（0x10400 + 40）
+ISA_DONE = 271                     # 完成标志写在 dmem 字 271（0x10400 + 60）
 ISA_CAP = 300                      # 几十条指令的程序，实测 N 记在 DEVNOTES
 # 期望值逐条对应 isa_probe.S 的注释；负数按二补数全宽比较。
 ISA_EXPECT = {
@@ -403,6 +403,10 @@ ISA_EXPECT = {
     263: 1,                        # 5 >= 5 -> 跳
     264: 1,                        # -1 >= 1 为假 -> 不跳
     265: 1,                        # 5 >= (3-2) 前递进分支 -> 跳
+    267: (-86) & 0xFFFFFFFF,       # xori -1（not）
+    268: (-2) & 0xFFFFFFFF,        # -8 >>> 2（算术右移，高位补 1）
+    269: (-1) & 0xFFFFFFFF,        # -1 >>> 31（全 1）
+    270: (-8) & 0xFFFFFFFF,        # -16 >>> 1（变量移位量来自寄存器）
 }
 
 
@@ -501,6 +505,104 @@ async def _check_int8_conv(dut, prefix):
     # 完成之后稳定。
     await run_cycles(dut, 20)
     check_dmem(dut, expected)
+
+
+# ---------------------------------------------------------------------------
+# 票 05：量化 MLP 核上推理（784 → 16 → 10）
+#
+# fixture 的稀疏描述与 tb/bare/mlp_probe.c 同源，但 golden 在宿主侧独立重算：
+# 两层 matvec 用 Python 的整数累加，激活/饱和/argmax 也照契约重写一遍。测试
+# 从不调用目标侧的取窗或推理代码。
+# ---------------------------------------------------------------------------
+MLP_PREFIX_VEC = "bare_mlp_s3"
+MLP_PREFIX_SCALAR = "bare_mlp_s3s"
+MLP_CAP = 400000               # 标量档 16×784 次乘加，实测 N 记在 DEVNOTES
+MLP_IN, MLP_HID, MLP_OUT = 784, 16, 10
+MLP_IN_DATA = {0: 7, MLP_IN - 1: 3}          # 首项 7、末项 3，其余 0
+MLP_W1 = {(0, 0): -2, (1, 0): 1, (2, 0): 20, (3, 0): 2,
+          (3, MLP_IN - 1): -1}
+MLP_B1 = [8, 2, 120, 0] + [0] * (MLP_HID - 4)
+MLP_SHIFT = [1] * 4 + [0] * (MLP_HID - 4)
+MLP_W2 = {(2, 1): 1, (2, 2): 1, (7, 2): 1}
+MLP_B2 = [-1, 0, 1, 0, 0, 0, 0, 5, 0, 0]
+
+
+def _golden_mlp(b2):
+    """独立整数 golden：顺序照契约（raw → +bias → ReLU → >>s → 饱和）。"""
+    inp = [MLP_IN_DATA.get(i, 0) for i in range(MLP_IN)]
+    raw = [sum(inp[i] * MLP_W1.get((r, i), 0) for i in range(MLP_IN))
+           for r in range(MLP_HID)]
+    biased = [raw[r] + MLP_B1[r] for r in range(MLP_HID)]
+    hid = [min(127, max(0, biased[r]) >> MLP_SHIFT[r]) for r in range(MLP_HID)]
+    raw2 = [sum(hid[i] * MLP_W2.get((c, i), 0) for i in range(MLP_HID))
+            for c in range(MLP_OUT)]
+    logits = [raw2[c] + b2[c] for c in range(MLP_OUT)]
+    # 并列取最小类别号：(logit, -c) 取最大，等价于严格大于才换冠军。
+    best = max(range(MLP_OUT), key=lambda c: (logits[c], -c))
+    return raw, biased, hid, raw2, logits, best
+
+
+async def _check_int8_mlp(dut, prefix, b2_class7=5):
+    """载入 MLP 映像、等到完成标志，逐值核对整组结果（不是只看类别）。"""
+    raw, biased, hid, raw2, logits, best = _golden_mlp(MLP_B2[:7] + [b2_class7] + MLP_B2[8:])
+    assert raw[:4] == [-14, 7, 140, 11], f"宿主 golden 第一层原始和：{raw[:4]}"
+    assert biased[:4] == [-6, 9, 260, 11], f"宿主 golden 加 bias：{biased[:4]}"
+    assert hid == [0, 4, 127, 5] + [0] * 12, f"宿主 golden 激活：{hid}"
+    assert logits == [-1, 0, 132, 0, 0, 0, 0, 132 if b2_class7 == 5 else 133, 0, 0], logits
+    assert best == (2 if b2_class7 == 5 else 7), f"宿主 golden 类别：{best}"
+
+    sym = _symbols(prefix)
+    seed = {}
+    if b2_class7 != MLP_B2[7]:
+        seed[sym["mlp_b2"] + 7] = b2_class7 & 0xFFFFFFFF
+    await boot_bare(dut, prefix, seed)
+
+    done = lambda: read_dmem(dut, sym["mlp_app_done"]) == 1
+    n, before = await run_until(dut, done, MLP_CAP)
+    assert before is False, f"{prefix}: 第 {n - 1} 拍就已经置位完成标志"
+    cocotb.log.info(f"{prefix}: 量化 MLP 完成 N={n}（上界 {MLP_CAP}），"
+                    f"类别 {read_dmem(dut, sym['mlp_class'])}")
+
+    expect = {sym["mlp_pre"]: 0xA05E0001}
+    for name, vals in (("mlp_l1_raw", raw), ("mlp_l1_biased", biased),
+                       ("mlp_hidden", hid), ("mlp_l2_raw", raw2),
+                       ("mlp_logits", logits)):
+        for i, v in enumerate(vals):
+            expect[sym[name] + i] = v & 0xFFFFFFFF
+    expect[sym["mlp_class"]] = best
+    expect[sym["mlp_post"]] = 0xA05E0002
+    expect[sym["mlp_post"] + 1] = 0xA05E0003
+    expect[sym["mlp_app_done"]] = 1
+    expect[sym["mlp_app_pad"]] = 0xA05E0004
+    expect[sym["mlp_app_pad"] + 1] = 0xA05E0005
+    check_dmem(dut, expect)
+
+    # 输入与参数表：跑完一字未改（fixture 是镜像里的数据，不是工作区）。
+    pre = {sym["mlp_in"]: 7, sym["mlp_in"] + MLP_IN - 1: 3,
+           sym["mlp_in"] + 1: 0, sym["mlp_in"] + 400: 0,
+           sym["mlp_w1"]: -2 & 0xFFFFFFFF,
+           sym["mlp_w1"] + 3 * MLP_IN + MLP_IN - 1: (-1) & 0xFFFFFFFF,
+           sym["mlp_b1"] + 2: 120, sym["mlp_b2"]: (-1) & 0xFFFFFFFF,
+           sym["mlp_b2"] + 7: b2_class7}
+    changed = [(w, v, read_dmem(dut, w)) for w, v in pre.items()
+               if read_dmem(dut, w) != (v & 0xFFFFFFFF)]
+    assert not changed, f"{prefix}: 输入/参数被改写（字, 初值, 现值）：{changed}"
+
+    # 完成之后稳定（最后一笔写的就是完成标志，不会再改结果）。
+    await run_cycles(dut, 20)
+    check_dmem(dut, expect)
+
+
+@cocotb.test()
+async def test_int8_mlp_vector(dut):
+    """s3：784 → 16 → 10 整条推理，两层的 matvec 都走描述符 job。"""
+    await _check_int8_mlp(dut, MLP_PREFIX_VEC)
+
+
+@cocotb.test()
+async def test_int8_mlp_tie_vector(dut):
+    """s3：把类别 7 的 bias 改成 6，只有它一项 logit 变 133，类别必须变 7。"""
+    await _check_int8_mlp(dut, MLP_PREFIX_VEC, b2_class7=6)
 
 
 @cocotb.test()

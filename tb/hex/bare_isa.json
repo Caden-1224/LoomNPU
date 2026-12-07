@@ -7,14 +7,17 @@
   "full_imem_words": 4096,
   "imem_words": 4096,
   "mnemonics": {
-    "addi": 19,
+    "addi": 24,
     "andi": 3,
     "bge": 4,
     "jal": 5,
     "lui": 2,
     "slli": 3,
+    "sra": 1,
+    "srai": 2,
     "sub": 1,
-    "sw": 11
+    "sw": 15,
+    "xori": 1
   },
   "stack": {
     "bottom": 129792,

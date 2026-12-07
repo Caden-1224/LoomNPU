@@ -1103,3 +1103,34 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - 变异 2 暴露「通不通过取决于清 0 是否真的落内存」：编译器不能证明 `win[6..7]` 无人读（`int8_matvec` 在另一个 TU），所以清 0 的尾部写保留了下来——这正是测试能看见它的前提。
 - **文件哈希**（md5）：`tb/bare/conv.ld` `bf9bbeba8e2baccc7a0f032eadbbebb5`、`tb/bare/conv_probe.c` `e9a77724c4a64eca888f3db0073f5566`、`tb/bare/conv_scalar.elf` `95df2c4b081aa9af2c4cdfeae3ae1a7e`、`tb/bare/conv_vec.elf` `c7196b1b2a77a1e4606e5fc2b74ebaec`、`tb/hex/bare_conv_s3s.imem.hex` `ae0bbcdbe13ba4b2a335b53cf39db75b`、`tb/hex/bare_conv_s3.imem.hex` `7ee3fbd23e3c9508f73aa8a9cb77989a`、`tb/hex/bare_conv_s3{s,}.dmem.hex` `63987f76ff62b9a8e0b831219a06b729`、`tb/hex/bare_conv_s3s.json` `e23f73fcde2a2bf714e1537dea34e9d0`、`tb/hex/bare_conv_s3.json` `3dcb00c6af94a5ec1988c94d7ef124a3`、`tb/bare/Makefile` `6bbd8dac7a5acf030814bf32adfdf502`、`tb/bare/test_loader.py` `cca375ce4c31aa6794211978bc3f1c8d`、`tb/test_s3.py` `60a21ea838f4ab3ffbd56b3e0fb423ce`、`tb/test_s3s.py` `317d2a1f822b40bf55b7d2e6e0c912ce`。
 - **文档**：README / README.zh-CN 增「int8 convolution / int8 二维卷积」小节（含 N=814/804、布局、三条变异），回归计数 211 → 213、装载器 108 → 154；ADR-0006 的 Measured evidence 补一句「票 04 未新增指令，只多出 `beq`（早已放行）」；`GLOSSARY.md` 增「互相关」「valid 窗口」两条。
+
+## 2026-12-07 · 票 05 双档量化 MLP 推理（s3 / s3s）
+
+- **里程碑**：`.scratch/s3-bare-metal-stack/issues/05-quantized-mlp-inference.md`。同一份 C 推理 `tb/bare/mlp_probe.c` 在两档各链一份 matvec：`int8ops_scalar.c`（s3s）与 `int8ops_vec.c`（s3），布局表 `tb/bare/mlp.ld`。真实 `784 → 16 → 10` 形状，fixture 与将来真实部署走同一条 `mlp_forward`（参数全是指针），无 fixture 专用分支。
+- **实跑数据**（WSL Ubuntu 22.04；riscv64-linux-gnu-gcc 11.4.0、Verilator 5.028、cocotb 1.9.2、Python 3.10）：
+  - `make CORE=s3` → **N=58257**（并列变体 **58259**）、`TESTS=9 PASS=9`；`make CORE=s3s` → **N=127991**（并列变体 **127993**）、`TESTS=8 PASS=8`。上界 400000。两档在完成拍之前一拍完成标志仍为 0，跑完 20 拍后结果不变。
+  - 第一层原始和 `[-14, 7, 140, 11]`、加 bias `[-6, 9, 260, 11]`、激活 `[0, 4, 127, 5]` + 12 个 0；第二层 logits `[-1, 0, 132, 0, 0, 0, 0, 132, 0, 0]`、类别 2；把类别 7 的 bias 从 5 改成 6 后 logits[7]=133、类别 7。两档逐字相同。
+  - 全扫 8 档：**m0 15 / m1a 22 / m1b 26 / m2 46 / m2s 35 / m3 56 / s3 9 / s3s 8 = 217**，FAIL=0、SKIP=0；m3 仿真时间仍 **18380.06 ns**。
+  - `make -C tb/bare check` → **259** 项装载器用例全 PASS（04 的 154 + MLP 双档 52×2 + isa 新指令 3 项）。
+  - 变异检验（四条各在两档被抓，全部还原后 md5 回到 `8f3a66a9…` 并转绿）：
+    1. 并列取最后一项（argmax 改成倒序扫描 + 严格 `>`）→ `AssertionError: dmem[920]=0x00000007, want 0x00000002`。
+    2. argmax 改无符号比较（`(unsigned)v[i] > (unsigned)v[best]`）→ `dmem[920]=0x00000000, want 0x00000002`（logit[0] = -1 的无符号值最大）。
+    3. 先 ReLU 再加 bias → `dmem[868]=0x00000008, want 0xfffffffa`（第一层第 0 行加 bias 后应为 -6）。
+    4. 去掉饱和（删 `if (v > 127) v = 127;`）→ `dmem[886]=0x00000082, want 0x0000007f`（激活 130）。
+- **映像位形**（`tb/bare/mlp.ld`，字索引）：`mlp_in` 64..847、`mlp_w1` 1024..13567（16×784）、`mlp_b1` 13568..13583、`mlp_shift` 13584..13599、`mlp_w2` 13600..13759（10×16）、`mlp_b2` 13760..13769；结果区 `mlp_pre` 848（哨兵 `0xA05E0001`）、`mlp_l1_raw` 852..867、`mlp_l1_biased` 868..883、`mlp_hidden` 884..899、`mlp_l2_raw` 900..909、`mlp_logits` 910..919、`mlp_class` 920、`mlp_post` 921..922、`mlp_app_done` 926（最后一笔）、`mlp_app_pad` 927..928。dmem 镜像 **13768** 字（`b2[8..9]` 为 0 被裁剪）、imem 整块 **4096** 字；两档 dmem 镜像逐字节相同（md5 `044e1c8e…`）。
+  - 指令直方图：scalar `add×16 / addi×58 / and×1 / andi×1 / auipc×3 / beq×2 / bge×4 / bgeu×1 / bltu×1 / bne×3 / jal×7 / jalr×5 / lui×16 / lw×22 / mul×1 / slli×4 / sra×1 / srai×1 / sw×22 / xori×1`；vec `add×11 / addi×54 / and×1 / andi×1 / auipc×3 / beq×2 / bge×2 / bgeu×1 / bltu×1 / bne×2 / jal×6 / jalr×5 / lui×17 / lw×21 / slli×1 / sra×1 / srai×1 / sw×27 / vstart×1 / xori×1`。
+  - 关键反汇编（scalar，`mlp_forward` 内 ReLU 段）：`sw a0,0(a4)`（写 l1_biased 前一拍是 `add a0,a0,a5` 加 bias）、`not a4,a0`（= `xori -1`）+ `srai a4,a4,0x1f` + `and a0,a0,a4` 是三目运算的无分支形式，随后 `sra a0,a0,a3` 用镜像里的 `shift[i]` 做变量右移，`bge a2,a0` 判 127 饱和。
+- **实现方法**：
+  - 契约顺序按票面：`raw = Σx·w`（int32）→ `+bias` → ReLU → `>> shift[i]` → 饱和 127 → 写 hidden；第二层 `raw + bias` → argmax（严格大于，并列保留最小类别号）。`l1_biased` 与 `l2_raw` 也写进 dmem，因为票面要求「能读两层原始和」。
+  - 隐藏激活由目标侧写 dmem 再作为第二层输入指针传入，所以 dmem 里看到的就是第二层消费的值（不是测试里另算一份）。
+  - 结果区用 `(NOLOAD)` 独立输出段钉死地址：多个输入段塞进同一个输出段再 `ADDR()` 会报 `undefined section`，多个段叠同一地址会报 `overlaps section`；地址一律按 `0x10000 + 4×字索引` 算（一开始按字索引当偏移写，ld 报 `.mlp.pre LMA overlaps .mlp.in`）。
+  - 测试：`tb/test_s3.py` 的 `MLP_*` 常量与 `_golden_mlp` 用宿主 python 重算整组结果并先自证票面四个关键值，再逐值比对 dmem（不是只看类别）；变体 B 在 boot 前把 `mlp_b2+7` seed 成 6，走同一条推理路径。`tb/test_s3s.py` 只换 prefix 复用。装载器 `check_mlp_images()` 核 16 个符号地址、互不重叠、fixture 稀疏项、结果区除 `pre`/`post`/`app_pad` 哨兵外全 0、13768 字、三条新指令真的出现、两档 hex 与重编逐字一致。
+  - RTL：`ALU_SRA = 4'd11`；OP-IMM funct3 `100`→`ALU_XOR`、`101`→`ALU_SRA`；R-type `{0100000,101}`→`ALU_SRA`，全部 `EXT_ISA` 门控。`elf2img.py` 白名单加 `xori/srai/sra`。`isa_probe.S` 扩到字 256..270（完成标志 271，N 从 54 变 67）。
+- **踩坑与修复**：
+  - 白名单先拦住三条真缺口（`xori/srai/sra`）。按 ADR-0006 的规则补译码而不是改 C 绕开——绕开只是把问题推给下一个编译器版本。
+  - 变异实验里想把 `>` 改成 `>=` 制造「并列取最后」，编译器改出 `blt`，被映像审计拦下（`助记符 'blt' 不在白名单`，第 0xd8 字）。改用「倒序扫描 + 严格 `>`」表达同一语义才过得去；这条正好是「审计先于仿真」的实证，写进 ADR-0006。
+  - 变异脚本第一版把备份写在被污染的中间状态（前一次还原没执行到），导致 M2/M3/M4 跑的是同一份二进制、全部「通过」。判据：每次变异前后 `md5sum` 必须变，还原后必须回到基线 `8f3a66a9…`；脚本现在每次从基点文件覆盖再打补丁。
+  - `mlp_class` 落在 `(NOLOAD)` 段 → elf2img 报 `BSS .mlp.cls 0x10e60..0x10e64`，`__bss_start` 不含它（0x10e84），启动代码不清它；它在被读之前就被推理写好，不影响语义。
+  - 测试里符号名写错两处：`sym['mlp_cls']`（实际 `mlp_class`）、`("mlp_hid", hid)`（实际 `mlp_hidden`）——首跑 `KeyError` 暴露；装载器里 `w1_w + 1` 应是 `w1_w + 784`（行 1 首项），也是首次 FAIL 抓出来的。
+- **文件哈希**（md5）：`rtl/core_m3.sv` `48237d2f12bffb6ef28fa51a73e4e0d3`、`tb/bare/mlp.ld` `2d72000a3404f0ec574c6a05221c3b58`、`tb/bare/mlp_probe.c` `8f3a66a9267d615a467397279b5b8702`、`tb/bare/mlp_scalar.elf` `c0ec1d685eedfd660aefa89111c5b6e4`、`tb/bare/mlp_vec.elf` `f8bd57b0838f8a2734c8e4f98ffab51d`、`tb/hex/bare_mlp_s3s.imem.hex` `a3d21a630b3fd76d38744d95421fb7fc`、`tb/hex/bare_mlp_s3.imem.hex` `278f0ce996130baaa7124a3d28ba5174`、`tb/hex/bare_mlp_s3{s,}.dmem.hex` `044e1c8e357010fc77fb624f7189be8a`、`tb/hex/bare_mlp_s3s.json` `cff9c39e20aa8852676778d520d6665a`、`tb/hex/bare_mlp_s3.json` `c46893f4170d1630752c4249c58cafed`、`tb/bare/Makefile` `2ba1a37e973883b34ec90bbafe2aab1d`、`tb/bare/test_loader.py` `aeae6a6227bffc2dd666371855d93383`、`tb/test_s3.py` `089fb970f4be18553e2c8ac4765e5f9f`、`tb/test_s3s.py` `529b88bd6528d9c68e58dd4e0676a34d`、`tb/bare/isa_probe.S` `39bdba884bf7545be6888f3f5f693801`、`tb/hex/bare_isa.imem.hex` `cf28b1b936ddde7a70ee5bb8503aa88e`、`tb/bare/elf2img.py` `d88192d10fcdc3f7b78bb8b1280c5395`。
+- **文档**：README / README.zh-CN 增「int8 MLP inference / int8 量化 MLP 推理」小节（N=58257/127991、布局、四条变异、三条新指令），回归计数 213 → 217、装载器 154 → 259；ADR-0006 补票 05 的 `xori/srai/sra` 与「`blt` 被审计拦下」的实证；ADR-0004 的 `EXT_ISA` 清单补全；`GLOSSARY.md` 增「量化推理契约」「隐藏激活」「Logits / 并列取最小类别」三条。

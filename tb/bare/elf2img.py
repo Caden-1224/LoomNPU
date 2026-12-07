@@ -39,6 +39,7 @@ STACK_RESERVE = 0x400                              # 栈位于 dmem 最高的 0x
 ALLOWED = {
     "addi", "add", "sub", "and", "or", "xor", "slt",   # 整数运算
     "andi", "slli",                                    # 标量 C 的掩码与地址缩放
+    "xori", "srai", "sra",                              # 票 05：not / 右移（量化缩放）
     "lui", "auipc",                                    # 立即数装入
     "lw", "sw",                                        # 访存
     "beq", "bne", "bltu", "bgeu", "bge",                # 分支（有/无符号比较）

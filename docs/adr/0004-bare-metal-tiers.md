@@ -5,7 +5,7 @@
 沿用 ADR-0003 的同一手法，在 `rtl/core_m3.sv` 上原地增加四个 elaboration 参数，不新建核：
 
 - `IMEM_IDX_W`（默认 8）/ `DMEM_IDX_W`（默认 8）：默认值维持 m3 历史的 256 字双存储；`s3`/`s3s` 传 12 / 14，得到 16 KiB 指令、64 KiB 数据（数据基址 `0x0001_0000`）。
-- `EXT_ISA`（默认 0）：置 1 时打开 `AUIPC` / `JALR` / `MUL` / `BLTU` / `BGEU`——这些是交叉编译产物实际暴露的缺口，不顺手补全 RV32I/RV32M。
+- `EXT_ISA`（默认 0）：置 1 时打开 `AUIPC` / `JALR` / `MUL` / `BLTU` / `BGEU`（票 01），随后按产物缺口补 `ANDI` / `SLLI` / `BGE`（票 03）与 `XORI` / `SRAI` / `SRA`（票 05）——全部来自交叉编译产物，不顺手补全 RV32I/RV32M。
 - `VECTOR_EN`（默认 1）：沿用 ADR-0003 的 `g_vec` / `g_novec` 结构；`s3s` 传 0，向量后端与 job FSM 在 elaboration 期整块剥离，custom-0 在该档没有译码，等价于未知 opcode 按 NOP 流过。
 
 存储索引宽度是「越过旧 256 字边界」的唯一保证：宽度决定截断是否存在，不靠软件小心不越界。指令/数据两份映像由 `tb/bare/elf2img.py` 从同一 ELF 拆出，装载器只写映像内的字——BSS 清零与建栈是 C 启动代码的职责，这样「C 读回 0」才证明是启动代码清的。

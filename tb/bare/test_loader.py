@@ -255,6 +255,105 @@ def check_conv_images():
                       committed == fresh, f"{len(committed)} vs {len(fresh)} 字")
 
 
+MLP = {"s3s": os.path.join(HEX, "bare_mlp_s3s"), "s3": os.path.join(HEX, "bare_mlp_s3")}
+# 地址写死在这里就是「布局契约」的第二道锁：C 侧改布局而忘了票面，载入前就红。
+MLP_WORDS = {"mlp_in": (64, 784), "mlp_w1": (1024, 16 * 784), "mlp_b1": (13568, 16),
+             "mlp_shift": (13584, 16), "mlp_w2": (13600, 10 * 16),
+             "mlp_b2": (13760, 10), "mlp_pre": (848, 1),
+             "mlp_l1_raw": (852, 16), "mlp_l1_biased": (868, 16),
+             "mlp_hidden": (884, 16), "mlp_l2_raw": (900, 10),
+             "mlp_logits": (910, 10), "mlp_class": (920, 1),
+             "mlp_post": (921, 2), "mlp_app_done": (926, 1), "mlp_app_pad": (927, 2)}
+# 结果区里能进镜像的只有 pre 哨兵；其余字（含 post/app_pad 的哨兵）要么 NOLOAD
+# 要么在 927 之后——镜像里若出现预置结果，就是「结果不是算出来的」。
+MLP_RESULT_ZONE = [(852, 68), (920, 1), (921, 2), (926, 1), (927, 2)]
+
+
+def check_mlp_images():
+    """票 05 的两份映像（tb/bare/mlp_probe.c + mlp.ld）：784 → 16 → 10。"""
+    for tier, suffix in (("s3s", "mlp_scalar.elf"), ("s3", "mlp_vec.elf")):
+        elf = os.path.join(HERE, suffix)
+        print(f"== 正向：{os.path.basename(elf)}（量化 MLP，{tier}）")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "bare_mlp_" + tier)
+            meta = elf2img.build(elf, out)
+            imem = [int(l, 16) for l in open(out + ".imem.hex")]
+            dmem = [int(l, 16) for l in open(out + ".dmem.hex")]
+            hist = meta["mnemonics"]
+            syms = meta["symbols"]
+
+            check(f"[{tier}] 入口 = 0", meta["entry"] == 0, f"entry={meta['entry']:#x}")
+            for name, (word, size) in MLP_WORDS.items():
+                want = 0x10000 + 4 * word
+                check(f"[{tier}] {name} 在字 {word}（{size} 字）",
+                      syms.get(name) == want, f"{syms.get(name) and hex(syms[name])} != {want:#x}")
+                check(f"[{tier}] {name} 4 字节对齐", syms.get(name, 1) % 4 == 0)
+            spans = sorted((w, w + n, n) for w, n in MLP_WORDS.values())
+            overlap = [(a, b) for (a, b, _), (c, _, _) in zip(spans, spans[1:]) if b > c]
+            check(f"[{tier}] 十六个缓冲区互不重叠", not overlap, f"{overlap}")
+            check(f"[{tier}] 参数区结束于字 13770，栈区从 0x1fb00 起",
+                  0x10000 + 4 * 13770 <= 0x1fb00, "栈与参数区重叠")
+
+            # fixture 真的烘进镜像：输入首项 7、末项 3，中间是 0；权重稀疏项在原位。
+            in_w = MLP_WORDS["mlp_in"][0]
+            w1_w = MLP_WORDS["mlp_w1"][0]
+            b1_w, sh_w = MLP_WORDS["mlp_b1"][0], MLP_WORDS["mlp_shift"][0]
+            w2_w, b2_w = MLP_WORDS["mlp_w2"][0], MLP_WORDS["mlp_b2"][0]
+            want_in = {in_w: 7, in_w + 783: 3, in_w + 1: 0, in_w + 400: 0}
+            check(f"[{tier}] 输入首项 7、末项 3（其余 0）",
+                  all(dmem[w] == v for w, v in want_in.items()),
+                  f"{[(w, dmem[w]) for w, v in want_in.items() if dmem[w] != v]}")
+            want_w1 = {w1_w: (-2) & 0xFFFFFFFF, w1_w + 784: 1,
+                       w1_w + 2 * 784: 20, w1_w + 3 * 784: 2,
+                       w1_w + 3 * 784 + 783: (-1) & 0xFFFFFFFF, w1_w + 4 * 784: 0}
+            check(f"[{tier}] 第一层权重四行首项与行 3 末项",
+                  all(dmem[w] == v for w, v in want_w1.items()),
+                  f"{[(w, hex(dmem[w]), hex(v)) for w, v in want_w1.items() if dmem[w] != v]}")
+            want_b1 = {b1_w: 8, b1_w + 1: 2, b1_w + 2: 120, b1_w + 3: 0, b1_w + 4: 0}
+            want_sh = {sh_w + i: (1 if i < 4 else 0) for i in range(16)}
+            check(f"[{tier}] 第一层 bias 与右移量",
+                  all(dmem[w] == v for w, v in list(want_b1.items()) + list(want_sh.items())),
+                  f"{[(w, dmem[w], v) for w, v in list(want_b1.items()) + list(want_sh.items()) if dmem[w] != v]}")
+            want_w2 = {w2_w + 2 * 16 + 1: 1, w2_w + 2 * 16 + 2: 1, w2_w + 7 * 16 + 2: 1,
+                       w2_w + 2 * 16: 0}
+            check(f"[{tier}] 第二层权重稀疏项",
+                  all(dmem[w] == v for w, v in want_w2.items()),
+                  f"{[(w, dmem[w], v) for w, v in want_w2.items() if dmem[w] != v]}")
+            want_b2 = {b2_w: (-1) & 0xFFFFFFFF, b2_w + 2: 1, b2_w + 7: 5, b2_w + 1: 0}
+            check(f"[{tier}] 第二层 bias（含并列的两个 132）",
+                  all(dmem[w] == v for w, v in want_b2.items()),
+                  f"{[(w, dmem[w], v) for w, v in want_b2.items() if dmem[w] != v]}")
+
+            # 结果区不烘值：除 pre 哨兵外全 0（NOLOAD 段不进镜像，剩下的是补零）。
+            deliberate = {848: 0xA05E0001, 921: 0xA05E0002, 922: 0xA05E0003,
+                          927: 0xA05E0004, 928: 0xA05E0005}
+            baked = [(w, hex(dmem[w])) for base, size in MLP_RESULT_ZONE
+                     for w in range(base, base + size)
+                     if w not in deliberate and dmem[w] != 0]
+            check(f"[{tier}] 结果区除 pre 哨兵外没有预置值", not baked, f"{baked}")
+            check(f"[{tier}] pre 哨兵 = 0xA05E0001",
+                  dmem[MLP_WORDS["mlp_pre"][0]] == 0xA05E0001)
+            check(f"[{tier}] dmem 13768 字", len(dmem) == 13768, f"{len(dmem)}")
+            check(f"[{tier}] imem 整块 4096 字", len(imem) == meta["full_imem_words"],
+                  f"{len(imem)}")
+
+            # 三条新补的定点指令每条都必须真的出现（ponytail：白名单不给「以后用」）。
+            for mnem in ("xori", "srai", "sra"):
+                check(f"[{tier}] 指令 {mnem} 出现在镜像里", hist.get(mnem, 0) >= 1, f"{hist}")
+            if tier == "s3s":
+                check("[s3s] 有标量 mul", hist.get("mul", 0) >= 1, f"{hist}")
+                check("[s3s] 没有 VSTART", hist.get("vstart", 0) == 0, f"{hist}")
+            else:
+                # 两层各一次 matvec：VSTART 只有一次（第二层 K=16 也是单发描述符）。
+                check("[s3] 有 VSTART", hist.get("vstart", 0) == 1, f"{hist}")
+                check("[s3] 没有标量 mul", hist.get("mul", 0) == 0, f"{hist}")
+
+            for sfx, fresh in ((".imem.hex", imem), (".dmem.hex", dmem)):
+                committed = [int(l, 16) for l in open(MLP[tier] + sfx)]
+                check(f"[{tier}] 提交的 bare_mlp_{tier}{sfx} 与重编一致",
+                      committed == fresh, f"{len(committed)} vs {len(fresh)} 字")
+
+
 def check_isa_image():
     """票 03 定向验收的汇编映像（isa_probe.S）：只该用票 03 补的那三条指令。"""
     print("== 正向：isa.elf（andi/slli/bge 边角，纯汇编）")
@@ -265,7 +364,8 @@ def check_isa_image():
         check("imem 整块 4096 字", meta["full_imem_words"] == 4096)
         # 这份映像只该用票 03 新补的三条 + 拼装它们的基础指令；出现 mul/vstart
         # 说明有人把别的程序链进来了（或者编译器偷偷换了指令）。
-        for m, at_least in (("andi", 3), ("slli", 3), ("bge", 4)):
+        for m, at_least in (("andi", 3), ("slli", 3), ("bge", 4),
+                            ("xori", 1), ("srai", 2), ("sra", 1)):
             check(f"至少 {at_least} 条 {m}", hist.get(m, 0) >= at_least, f"{hist}")
         check("没有 mul", hist.get("mul", 0) == 0, f"{hist}")
         check("没有 vstart", hist.get("vstart", 0) == 0, f"{hist}")
@@ -338,6 +438,7 @@ def main():
     check_job_probe()
     check_ops_images()
     check_conv_images()
+    check_mlp_images()
     check_isa_image()
 
     print()

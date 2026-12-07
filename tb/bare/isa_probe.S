@@ -72,6 +72,21 @@ L_fwd_taken:
     addi    a5, zero, 1
 L_fwd_done:
 
+    /* --- xori：编译器把 ReLU 写成无分支时用 not（= xori -1） --- */
+    addi    a6, zero, 0x55
+    xori    a7, a6, -1              /* ~85 = 0xFFFFFFAA = -86 */
+
+    /* --- srai：负数右移高位补 1（-8 >>> 2 = -2；-1 >>> 31 = -1） --- */
+    addi    s9, zero, -8
+    srai    s9, s9, 2
+    addi    s10, zero, -1
+    srai    s10, s10, 31
+
+    /* --- sra：变量移位量来自寄存器（-16 >>> 1 = -8） --- */
+    addi    s11, zero, -16
+    addi    t4, zero, 1
+    sra     t5, s11, t4
+
     /* --- 结果落到 dmem 字 256 起，最后写完成标志 --- */
     li      t0, 0x10400
     sw      a1, 0(t0)               /* 256: 36 */
@@ -84,6 +99,10 @@ L_fwd_done:
     sw      s4, 28(t0)              /* 263: 1 */
     sw      s7, 32(t0)              /* 264: 1 */
     sw      a5, 36(t0)              /* 265: 1 */
+    sw      a7, 44(t0)              /* 267: -86 */
+    sw      s9, 48(t0)              /* 268: -2 */
+    sw      s10, 52(t0)             /* 269: -1 */
+    sw      t5, 56(t0)              /* 270: -8 */
     addi    t1, zero, 1
-    sw      t1, 40(t0)              /* 266: done */
+    sw      t1, 60(t0)              /* 271: done */
 1:  j       1b

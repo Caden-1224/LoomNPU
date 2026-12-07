@@ -331,6 +331,7 @@ module core_top #(
     // 左移：C 的地址缩放（`w + r*kpad` 之于 32 位元素）与掩码运算都落成
     // slli/andi，编译器不会替你避开。移位器就是一根 32 位桶形移位器。
     localparam logic [3:0] ALU_SLL   = 4'd10; // 结果 = rs1 << shamt（EXT_ISA）
+    localparam logic [3:0] ALU_SRA   = 4'd11; // 结果 = 有符号 rs1 >>> shamt（EXT_ISA）
 
     // 译码输出（全部在 ID 级组合产生，下一拍随 ID/EX 锁存）。
     logic [31:0] id_imm;
@@ -431,6 +432,24 @@ module core_top #(
                         id_imm         = {27'd0, if_id.instr[24:20]};
                         id_alu_op      = ALU_SLL;
                     end
+                    // XORI / SRAI：票 05 的 C 生成 `not`（xori -1）与「非负值右移」
+                    // 的算术右移。SRAI 的移位量同样是 shamt[4:0]。
+                    3'b100: if (EXT_ISA != 0) begin
+                        id_wb_en       = 1'b1;
+                        id_uses_rs1    = 1'b1;
+                        id_alu_use_imm = 1'b1;
+                        id_imm         = id_imm_i;
+                        id_alu_op      = ALU_XOR;
+                    end
+                    // ponytail: funct3=101 一律译成算术右移。SRLI（imm[30]=0）不在
+                    // 允许清单里，产物也不会出现；真要支持 SRLI 得先看 instr[30]。
+                    3'b101: if (EXT_ISA != 0) begin
+                        id_wb_en       = 1'b1;
+                        id_uses_rs1    = 1'b1;
+                        id_alu_use_imm = 1'b1;
+                        id_imm         = {27'd0, if_id.instr[24:20]};
+                        id_alu_op      = ALU_SRA;
+                    end
                     default: ;  // 其他 I-type 不在清单：不写回
                 endcase
             end
@@ -448,6 +467,8 @@ module core_top #(
                     {7'b0000000, 3'b110}: id_alu_op = ALU_OR;
                     {7'b0000000, 3'b100}: id_alu_op = ALU_XOR;
                     {7'b0000000, 3'b010}: id_alu_op = ALU_SLT;
+                    // SRA：变量移位量（来自寄存器），mlp 的每神经元右移用它。
+                    {7'b0100000, 3'b101}: if (EXT_ISA != 0) id_alu_op = ALU_SRA;
                     // RV32M 只取 MUL（int8 dot/matvec 的最小充分集）：乘积
                     // 低 32 位与有无符号解释无关，所以不需要 $signed，也
                     // 不需要 MULH/DIV/REM。m3 默认档不认这条编码，退回不写回。
@@ -777,6 +798,9 @@ module core_top #(
             ALU_AUIPC: ex_result = id_ex.pc + id_ex.imm;
             // 只有低 5 位参与移位（RISC-V 规定），高位来自 shamt 之外的编码位。
             ALU_SLL:   ex_result = ex_rs1_v << ex_op_b[4:0];
+            // 算术右移：高位补符号位（-8 >>> 2 = -2）。票 05 的 C 在 ReLU 之后
+            // 才移位，值非负，所以这里与逻辑右移结果相同——但语义按 sra 写。
+            ALU_SRA:   ex_result = $signed(ex_rs1_v) >>> ex_op_b[4:0];
             default: ex_result = 32'd0;
         endcase
     end

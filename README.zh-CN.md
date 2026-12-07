@@ -1,0 +1,356 @@
+# LoomNPU
+
+**可复现的 RISC-V 标量核与解耦向量加速器，支持 NPU 式命令流执行**
+
+[![English](https://img.shields.io/badge/lang-English-blue?style=flat-square)](README.md)
+
+![ISA](https://img.shields.io/badge/ISA-RV32I%20subset%20%2B%20MUL-blue?style=flat-square)
+![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
+![仿真](https://img.shields.io/badge/simulation-Verilator%205.028-orange?style=flat-square)
+![验证](https://img.shields.io/badge/verification-cocotb%201.9.2-green?style=flat-square)
+![测试](https://img.shields.io/badge/tests-200%20passed-brightgreen?style=flat-square)
+![里程碑](https://img.shields.io/badge/milestone-M3%20%2B%20档位二%20complete-success?style=flat-square)
+
+LoomNPU 是一个紧凑、周期精确的 RTL 实现，包含 RISC-V 标量核与解耦向量加速器。项目按一组可独立验证的里程碑逐步推进：
+
+> **M0 单周期核 → M1 五级流水线 → M2 解耦向量后端 → M3 命令流执行 → 档位二 参数化对比**
+
+每个里程碑都配有可复现的 cocotb 回归、精确周期断言、波形检查和实测文档。实现强调紧凑 RTL 与清晰的微架构机制：指令队列、记分板、重排序缓冲区、内存屏障与硬件 job 控制器。
+
+档位二把 M2 的同一份 RTL 参数化为纯标量 **m2s** 与加向量 **m2** 两档，补上共享的单周期 `MUL`，并在相同数据与相同结果地址上测量 16 元素点积的公平周期对比。
+
+微架构借鉴开源 [Google Coral NPU](https://github.com/google-coral/coralnpu) 的发射 / 执行分离与队列解耦组织；命令流设计采用 ARM Ethos-U 与 NVIDIA NVDLA 的描述符和 job 提交模式。
+
+## 核心能力
+
+- **RV32I 子集标量核**：提供单周期基线及两种五级流水线变体。
+- **共享 RV32M `MUL`**：m2s/m2 两档在 EX 单周期产生乘积的低 32 位。
+- **参数化标量 / 向量档**：同一份 `core_m2.sv` 通过 `VECTOR_EN` 在 elaboration 期选档。
+- **完整的冒险处理**：包含全停顿与 forwarding 两种流水线实现，覆盖分支冲刷和 load-use 停顿。
+- **128-bit 向量后端**：4 个 32-bit lane、4 条自定义向量指令、4 项指令队列、4 项 ROB，以及基于 scoreboard 的依赖跟踪。
+- **解耦执行**：允许独立标量算术与向量计算重叠，同时保持内存访问顺序。
+- **NPU 式命令流**：使用 6 字 matvec 描述符、`VSTART` 指令和 `J_FETCH → J_GEN → J_FLAG` 硬件控制器。
+- **硬件微操作生成**：复用现有向量队列、后端、scoreboard、ROB 与数据存储器。
+- **精确周期测试**：在 `N−1` 与 `N` 周期检查架构状态，确保结果既不会提前也不会延迟出现。
+- **公平的 kernel 级周期对比**：m2s/m2 使用相同点积数据与相同结果地址。
+- **完整的公开证据**：覆盖指令编码、周期模型、实测 trace、设计边界与复现命令。
+
+## 项目状态
+
+| 里程碑 | 实现内容 | 状态 | 验证 |
+| --- | --- | --- | --- |
+| **M0** | 单周期 RV32I 子集核 | 已完成 | 15/15 |
+| **M1a** | 全停顿五级流水线 | 已完成 | 22/22 |
+| **M1b** | 带 forwarding 的五级流水线 | 已完成 | 26/26 |
+| **M2** | 解耦向量后端 | 已完成 | 46/46 |
+| **m2s** | 由 `core_m2.sv` 生成的纯标量档 | 已完成 | 35/35 |
+| **M3** | 描述符驱动的命令流执行 | 已完成 | 56/56 |
+
+六种配置均独立构建并通过全部测试，无 skip。完整回归共 **200 项测试**。
+
+## 体系结构
+
+### 标量前端
+
+M1 将单周期数据通路拆分为五个流水级。M1a 通过停顿解决冒险，M1b 增加 forwarding，将数据停顿收敛到不可避免的 load-use 情况。
+
+```text
+         ┌──────┐   ┌──────┐   ┌────────────┐   ┌──────┐   ┌──────┐
+   pc ──▶│  IF  │──▶│  ID  │──▶│     EX     │──▶│ MEM  │──▶│  WB  │──▶ regs
+         │ 取指 │   │ 译码 │   │ ALU / 分支 │   │ 访存 │   │ 写回 │
+         └──────┘   └──┬───┘   └─────▲──────┘   └──────┘   └──────┘
+                       │             │
+                       │             └── EX/MEM→EX、MEM/WB→EX forwarding
+                       └───────────────── hazard 检测：M1a 全停顿 / M1b 仅 load-use
+```
+
+### 参数化标量与向量档
+
+`rtl/core_m2.sv` 把 `VECTOR_EN` 暴露为 elaboration 参数。默认 `VECTOR_EN=1` 构建 m2；`make CORE=m2s` 传入 `-GVECTOR_EN=0`，构建纯标量 m2s 档。两档共享同一份五级标量前端、forwarding、load-use interlock、分支处理与 `MUL`，唯一差别是是否生成向量后端。
+
+所有向量信号声明保留在模块级以维持观测路径稳定。向量逻辑放进 `g_vec` generate 分支，`g_novec` 将六根标量 / 向量耦合线恒置零。共享数据存储的唯一写口仍由主标量 `always_ff` 驱动。
+
+### 解耦向量后端
+
+M2 保留 M1b 标量前端，并增加自定义向量译码通路。向量指令进入指令队列后独立执行；结果先进入 ROB，按序退休后才写回向量寄存器堆。
+
+```text
+                         ID 发射
+                            │
+                            ▼
+                   ┌────────────────┐   lane 0..3    ┌──────────┐
+          vregs ◀──│ ROB 按序退休   │◀── 128bit ────│ 执行单元 │
+            ▲      └────────────────┘                └─────▲────┘
+            │             ▲                                  │
+            └─ scoreboard ┘        instruction queue (4) ────┘
+                                       ▲
+                                       │ 向量指令入队即放行
+                                     ID
+```
+
+队列与 ROB 的合并预算为 4 项。scoreboard 跟踪 RAW / WAW 依赖，双向 memory barrier 则保证标量与向量访问共享 dmem 时仍遵守程序顺序。
+
+### 命令流控制器
+
+M3 增加 job 控制器，但不新增独立计算数据通路。软件写入 6 字 matvec 描述符并执行 `VSTART`；硬件随后读取描述符、生成向量微操作、等待退休并置位 `done`。
+
+```text
+                         VSTART
+                            │
+                      ┌─────▼─────┐
+       描述符 dmem ───▶│  J_FETCH  │  读取 6 个描述符字
+                      └─────┬─────┘
+                            ▼
+                      ┌──────────┐
+                      │  J_GEN   │  生成 VXOR / VLE / VMAC / VRED
+                      └─────┬────┘
+                            ▼
+                 M2 instruction queue
+                            │
+                            ▼
+                 M2 后端 / ROB / dmem
+                            │
+                      ┌─────▼─────┐
+                      │  J_FLAG   │  排空后写 done=1
+                      └───────────┘
+```
+
+每个 matvec 行被拆解为以下微操作序列：
+
+```text
+VXOR v3, v3, v3
+for each 4-element chunk:
+    VLE  v1, W[row, chunk]
+    VLE  v2, x[chunk]
+    VMAC v3, v1, v2
+VRED v3 -> y[row]
+```
+
+`VRED` 是没有 ISA 编码的内部微操作。它将四个 32-bit lane 以回绕加法归约，写回一个输出字。job 使用 `v1`–`v3` 作为 scratch register；`v0` 与 `v4`–`v7` 不受影响。
+
+### 指令与描述符契约
+
+m2s/m2 的标量子集包含 13 条 RV32I 指令——`ADD`、`SUB`、`AND`、`OR`、`XOR`、`SLT`、`ADDI`、`LUI`、`LW`、`SW`、`BEQ`、`BNE`、`JAL`——以及 RV32M `MUL`。`MUL` 使用 opcode `0110011`、`funct7=0000001`、`funct3=000`，结果为 `rs1 × rs2` 的低 32 位，回绕且无标志位。m0/m1/m3 仍保持 13 条 RV32I 子集。
+
+向量后端实现 4 条 custom-0 指令：
+
+| `funct3` | 指令 | 操作 |
+| --- | --- | --- |
+| `000` | `VLE32 vd, imm(rs1)` | 将四个连续 32-bit 字载入 `vd[0..3]` |
+| `001` | `VSE32 vs, imm(rs1)` | 将 `vs[0..3]` 写入四个连续 32-bit 字 |
+| `010` | `VMAC vd, vs1, vs2` | `vd[i] += vs1[i] * vs2[i]`，32-bit 回绕 |
+| `011` | `VXOR vd, vs1, vs2` | `vd[i] = vs1[i] ^ vs2[i]`；`VXOR vd,vd,vd` 清零 |
+
+四条指令均使用 custom-0 opcode `7'b0001011`。lane 0 位于最低 32 bit，`v0` 不是恒零寄存器。完整字段布局见 [M2 周期观测](docs/m2-cycle-observation.md)。
+
+M3 描述符由六个连续 32-bit 字组成：
+
+| 字 | 字段 | 含义 |
+| --- | --- | --- |
+| 0 | `in_base` | 输入 `x` 的字节地址 |
+| 1 | `w_base` | 行主序权重矩阵 `W` 的字节地址 |
+| 2 | `out_base` | 输出 `y` 的字节地址 |
+| 3 | `K` | 每行元素数；`K >= 4` 且为 4 的倍数 |
+| 4 | `R` | 行数；`R >= 1`，不必为 4 的倍数 |
+| 5 | `done` | 软件写 0，硬件完成后写 1 |
+
+地址均为字节地址，且必须按 4 字节字对齐。`R=0` 用作空 job 控制路径，不生成计算微操作而直接完成。
+
+`VSTART` 使用 custom-0 opcode `7'b0001011`、`funct3=100` 与 `rd=0` 的 I-type 布局。描述符字节地址为 `D = rs1 + sign_extend(imm12)`。对 matvec job，微操作总数为 `M = R × (2 + 3K/4)`；若 `VSTART` 在沿 `E0` 发射，则完成沿为 `F = E0 + 7 + 6M`。
+
+## 实测结果
+
+以下数据均来自 Verilator 仿真。各配置采用一致的架构完成口径：寄存器、向量寄存器与数据存储器首次同时达到期望终值的周期。
+
+### 标量流水线对比
+
+不同配置运行同一个 `tb/hex/loop.hex` 程序：
+
+| 配置 | 周期数 | 测试数 | 观测 |
+| --- | ---: | ---: | --- |
+| M0 单周期 | **16** | 15 | 每条指令一个周期 |
+| M1a 全停顿 | **42** | 22 | 16 拍基线 + 4 拍填充 + 14 个终点前停顿 + 4×2 拍分支冲刷 |
+| M1b forwarding | **28** | 26 | 16 拍基线 + 4 拍填充 + 4×2 拍分支冲刷；无数据停顿 |
+| M2 解耦后端 | **28** | 46 | 标量周期行为与 M1b 一致 |
+| m2s 纯标量档 | **28** | 35 | 与 M1b、m2 的标量周期行为一致 |
+| M3 命令流 | **28** | 56 | 复用同一组标量周期断言 |
+
+`loop.hex` 共包含 17 条动态指令。16 周期是最后一次寄存器写回后架构状态首次齐全的位置；最后一条不写寄存器的 `BNE` 与进入自环发生在第 17 周期。M0 测试同时保留这两个测量口径。
+
+M1b 相对 M1a 消除了 **14 个实测终点前停顿气泡**。M1a 周期数较高，反映了流水线填充与冒险停顿；流水线的收益在于缩短关键路径，而 Verilator 不测量时钟频率。
+
+### 解耦证据
+
+- **M2 解耦探针**：实测 16 周期，串行化时间模型上界为 22 周期，吸收了 6 周期独立标量工作。
+- **M3 job 级解耦**：包含 8 条独立标量 `ADDI` 的 4×4 matvec job 实测 136 周期，串行化时间模型上界为 144 周期。
+
+这些数据用于量化当前调度策略下的重叠效果。频率、功耗与面积不在仿真测量范围内。
+
+### 参数化两档点积对比
+
+同一个 16 元素 int32 点积 kernel 在 m2s 与 m2 下使用相同输入数据和相同结果地址，两档都在 `dmem[32]` 得到 **816**。
+
+| 档位 | 程序 | 周期数 | 动态指令数 | IPC |
+| --- | --- | ---: | ---: | ---: |
+| m2s | `dot16_scalar.hex` | **182** | 134 | 0.736 |
+| m2 | `dot16_vector.hex` | **92** | 43 | 0.467 |
+
+实测周期数比为 **182 / 92 ≈ 1.98×**。来源是动态指令数削减与解耦重叠，不是 lane 并行：向量后端每拍只处理一个 lane，VMAC 吞吐与标量单周期 `MUL` 同为 1 MAC/拍。向量档 IPC 更低，反映一条向量指令占用四个 lane 周期以及 scoreboard 停顿；本对比以整个 kernel 的总周期数为指标。
+
+完整程序、`N−1` / `N` 精确夹逼、周期对账与复现命令见[档位二周期对比](docs/s2-cycle-comparison.md)。
+
+完整周期表、微操作发射沿、停顿窗口与复现命令见：
+
+- [M1 周期对比](docs/m1-cycle-comparison.md)
+- [M2 周期观测](docs/m2-cycle-observation.md)
+- [M3 周期观测](docs/m3-cycle-observation.md)
+- [档位二参数化周期对比](docs/s2-cycle-comparison.md)
+
+## 快速开始
+
+### 环境要求
+
+已验证环境：
+
+- WSL2 Ubuntu 22.04 或同类 Linux 环境
+- Verilator 5.028
+- cocotb 1.9.2
+- Python 3.10.12
+- GNU Make
+- C++ 构建工具及 Verilator 开发依赖
+
+在 Debian/Ubuntu 上安装所需软件包：
+
+```bash
+sudo apt update
+sudo apt install -y git make g++ perl python3 python3-dev python3-pip
+sudo apt install -y autoconf flex bison help2man
+python3 -m pip install cocotb==1.9.2
+```
+
+从源码安装 Verilator，以复现已验证的 5.028 版本：
+
+```bash
+git clone --branch v5.028 --depth 1 https://github.com/verilator/verilator.git
+cd verilator
+autoconf
+./configure --prefix=/usr/local
+make -j"$(nproc)"
+sudo make install
+cd ..
+```
+
+以上命令是环境搭建示例；不同发行版的软件包名称可能不同。若系统限制全局安装 Python 包，请使用独立 Python 虚拟环境。
+
+### 克隆与仿真
+
+```bash
+git clone https://github.com/Caden-1224/LoomNPU.git
+cd LoomNPU/tb
+```
+
+运行完整配置：
+
+```bash
+make CORE=m0     # 15 项测试
+make CORE=m1a    # 22 项测试
+make CORE=m1b    # 26 项测试
+make CORE=m2     # 46 项测试
+make CORE=m2s    # 35 项测试
+make CORE=m3     # 56 项测试
+```
+
+运行定向测试：
+
+```bash
+make CORE=m1b TESTCASE=test_loop_accumulate
+make CORE=m2 TESTCASE=test_decouple_probe
+make CORE=m2s TESTCASE=test_dot16_scalar
+make CORE=m2  TESTCASE=test_dot16_vector
+make CORE=m3 TESTCASE=test_job_decouple
+make CORE=m3 TESTCASE=test_post_job_vec
+```
+
+每种配置使用独立的 `sim_build/<core>` 构建目录，避免旧 Verilator 二进制污染跨配置对比。
+
+### 波形检查
+
+测试框架默认启用 VCD。运行后可查看 `dump.vcd`，检查：
+
+- 流水线 `valid`、bubble、flush 与 stall；
+- forwarding 通路和 load-use 停顿；
+- 向量队列占用、scoreboard 状态、ROB 退休与 lane 时序；
+- M3 描述符取数、job FSM 转移、微操作生成与 `done` 写回。
+
+## 仓库结构
+
+```text
+rtl/
+  core_top.sv             M0 单周期基线
+  core_m1.sv              M1 五级流水线（FORWARD=0/1）
+  core_m2.sv              M2 解耦向量后端 + VECTOR_EN 两档（m2/m2s）
+  core_m3.sv              M3 命令流控制器
+tb/
+  Makefile                配置选择与独立构建目录
+  common.py               共享时钟、复位、hex 载入与断言辅助函数
+  test_m0.py              15 项单周期测试
+  test_m1a.py             22 项全停顿流水线测试
+  test_m1b.py             26 项 forwarding 流水线测试
+  test_m2.py              46 项解耦向量后端测试
+  test_m2s.py             35 项纯标量档测试
+  test_m3.py              56 项命令流测试
+  hex/                    64 个手写程序及逐行汇编说明
+docs/
+  m1-cycle-comparison.md  三核周期对比与气泡账
+  m2-cycle-observation.md 向量时序、解耦与停顿行为
+  m3-cycle-observation.md 描述符、job 周期模型与命令流 trace
+  s2-cycle-comparison.md   参数化两档点积周期与加速比对账
+  adr/                     体系结构决策记录
+GLOSSARY.md                硬件与项目术语表
+```
+
+## 验证方法
+
+- **架构观测缝**：测试只观察顶层时钟、复位、`pc`、寄存器堆与存储数组。
+- **不绑定微架构实现**：stall、bubble、flush、queue 与 scoreboard 行为通过波形检查，不作为架构断言。
+- **精确周期夹逼**：定向周期测试检查 `N−1` 周期终值尚未齐全、`N` 周期终值完整出现。
+- **确定性 fixture**：程序采用手写编码，并记录预置数据、期望状态与周期推导。
+- **证据可复现**：文档同时提供仿真命令、周期模型与 fixture 级期望状态。
+- **带原理注释的 RTL**：模块与流水级注释使用中文解释硬件原理，并保留标准英文微架构术语。
+
+## 路线图
+
+当前 M0–M3 与档位二范围已完成。后续计划包括：
+
+1. **裸机软件栈**——C 运行时、描述符提交与完成处理、int8 算子库，以及 MNIST MLP 端到端部署。
+2. **可选 FPGA 上板**——综合、时序收敛、块 RAM 集成，并在 Tang Nano 20K 上验证。
+
+## 文档
+
+- [M1 周期对比](docs/m1-cycle-comparison.md)
+- [M2 解耦向量后端](docs/m2-cycle-observation.md)
+- [M3 命令流执行](docs/m3-cycle-observation.md)
+- [档位二参数化周期对比](docs/s2-cycle-comparison.md)
+- [Hex fixture 指南](tb/hex/README.md)
+- [术语表](GLOSSARY.md)
+- [自定义向量编码决策](docs/adr/0001-custom-vector-encoding.md)
+- [命令流体系结构决策](docs/adr/0002-command-stream-execution.md)
+- [参数化两档与 MUL 基线决策](docs/adr/0003-parameterized-tiers-mul-baseline.md)
+
+## 范围与限制
+
+- m0/m1/m3 使用 13 条指令的 RV32I 子集；m2s/m2 仅额外实现 RV32M `MUL`，不含 `MULH`、除法与取余。
+- 不包含中断、异常、CSR、`JALR` 与移位指令。
+- 向量部分采用紧凑自定义编码，不兼容 RVV 1.0。
+- m2s/m2 对比只是一个点积 kernel 的周期数比，不是频率、功耗或面积结果。
+- M3 job 以排空串行方式生成微操作，优先保证 job 内周期行为确定，而非追求微操作间重叠。
+- 软件通过轮询 `done` 检测完成；当前粗 barrier 下，轮询 LW 只在 job 完成后放行。
+- 非法 `K`/`R` 不会触发 trap。8-bit 计数器与 256 字存储器是刻意的实现边界。
+- Verilator 结果是周期精确的仿真数据，不是频率、功耗或面积指标。
+- 仓库尚未指定 `LICENSE`。在适用法律例外之外进行再分发或复用前，请先取得作者许可。
+
+## 参考与归因
+
+- **第一参考架构**：[Google Coral NPU](https://github.com/google-coral/coralnpu)，Apache-2.0——发射 / 执行分离、指令队列、scoreboard、ROB 与面向配置的组织方式。
+- **命令流参考**：ARM Ethos-U 与 NVIDIA NVDLA——描述符提交与硬件自主执行 job 的思想。
+- **驱动研读参考**：Rockchip RKNPU——真实 NPU job 提交与驱动组织。

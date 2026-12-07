@@ -1,0 +1,356 @@
+# LoomNPU
+
+**A reproducible RISC-V scalar core and decoupled vector accelerator with NPU-style command-stream execution**
+
+[![简体中文](https://img.shields.io/badge/lang-简体中文-red?style=flat-square)](README.zh-CN.md)
+
+![ISA](https://img.shields.io/badge/ISA-RV32I%20subset%20%2B%20MUL-blue?style=flat-square)
+![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
+![Simulation](https://img.shields.io/badge/simulation-Verilator%205.028-orange?style=flat-square)
+![Verification](https://img.shields.io/badge/verification-cocotb%201.9.2-green?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-200%20passed-brightgreen?style=flat-square)
+![Milestone](https://img.shields.io/badge/milestone-M3%20%2B%20tier%202%20complete-success?style=flat-square)
+
+LoomNPU is a compact, cycle-accurate RTL implementation of a RISC-V scalar core and a decoupled vector accelerator. The project is organized as a sequence of independently verifiable milestones:
+
+> **M0 single-cycle core → M1 five-stage pipeline → M2 decoupled vector backend → M3 command-stream execution → Tier 2 parameterized comparison**
+
+Every milestone is backed by reproducible cocotb regression, exact-cycle assertions, waveform inspection, and measured documentation. The implementation emphasizes compact RTL and explicit microarchitectural mechanisms: instruction queues, scoreboards, reorder buffers, memory barriers, and hardware job controllers.
+
+Tier 2 parameterizes the M2 RTL into scalar-only **m2s** and vector-enabled **m2** configurations, adds a shared single-cycle `MUL`, and measures a fair 16-element dot-product comparison on identical data and output addresses.
+
+The microarchitecture draws on the dispatch/execute separation and queue-based decoupling of the open-source [Google Coral NPU](https://github.com/google-coral/coralnpu). The command-stream design follows descriptor and job-submission patterns used by ARM Ethos-U and NVIDIA NVDLA.
+
+## Core capabilities
+
+- **RV32I subset scalar core** with a single-cycle baseline and two five-stage pipeline variants.
+- **Shared RV32M `MUL`** in the m2s/m2 configurations, producing the low 32-bit product in one EX cycle.
+- **Parameterized scalar/vector tiers** elaborated from the same `core_m2.sv` with `VECTOR_EN`.
+- **Hazard-correct pipeline** with full-stall and forwarding implementations, including branch flush and load-use handling.
+- **128-bit vector backend** with four 32-bit lanes, four custom vector instructions, a 4-entry instruction queue, a 4-entry ROB, and scoreboard-based dependency tracking.
+- **Decoupled execution** allowing independent scalar arithmetic to overlap with vector work while preserving memory ordering.
+- **NPU-style command stream** using a six-word matvec descriptor, a `VSTART` instruction, and a hardware `J_FETCH → J_GEN → J_FLAG` controller.
+- **Hardware-generated micro-operations** that reuse the existing vector queue, backend, scoreboard, ROB, and data memory.
+- **Exact-cycle timing tests** with architectural state checks at `N−1` and `N` cycles.
+- **Fair kernel-level cycle comparison** between m2s and m2 using identical dot-product data and a shared result location.
+- **Detailed public evidence** covering instruction encoding, cycle models, measured traces, design boundaries, and reproduction commands.
+
+## Project status
+
+| Milestone | Implementation | Status | Verification |
+| --- | --- | --- | --- |
+| **M0** | Single-cycle RV32I subset core | Complete | 15/15 tests |
+| **M1a** | Five-stage pipeline with full stalls | Complete | 22/22 tests |
+| **M1b** | Five-stage pipeline with forwarding | Complete | 26/26 tests |
+| **M2** | Decoupled vector backend | Complete | 46/46 tests |
+| **m2s** | Scalar-only tier from `core_m2.sv` | Complete | 35/35 tests |
+| **M3** | Descriptor-driven command-stream execution | Complete | 56/56 tests |
+
+All six configurations build and pass independently with no skips. The full regression contains **200 tests**.
+
+## Architecture
+
+### Scalar frontend
+
+M1 splits the single-cycle datapath into five stages. M1a resolves hazards by stalling, while M1b adds forwarding and reduces data stalls to the unavoidable load-use case.
+
+```text
+         ┌──────┐   ┌──────┐   ┌────────────┐   ┌──────┐   ┌──────┐
+   pc ──▶│  IF  │──▶│  ID  │──▶│     EX     │──▶│ MEM  │──▶│  WB  │──▶ regs
+         │Fetch │   │Decode│   │ALU / Branch│   │Memory│   │Write │
+         └──────┘   └──┬───┘   └─────▲──────┘   └──────┘   └──────┘
+                       │             │
+                       │             └── EX/MEM→EX, MEM/WB→EX forwarding
+                       └───────────────── hazards: M1a full stall / M1b load-use only
+```
+
+### Parameterized scalar and vector tiers
+
+`rtl/core_m2.sv` exposes `VECTOR_EN` as an elaboration-time parameter. The default `VECTOR_EN=1` builds m2; `make CORE=m2s` passes `-GVECTOR_EN=0` and builds the scalar-only m2s tier. Both tiers share the same five-stage scalar frontend, forwarding, load-use interlock, branch handling, and `MUL`; only the vector backend is generated or removed.
+
+All vector signal declarations remain at module scope for stable observation. Vector behavior is placed in the `g_vec` generate branch, while `g_novec` ties the six scalar/vector coupling signals to zero. The main scalar `always_ff` remains the only driver of the shared data-memory write port.
+
+### Decoupled vector backend
+
+M2 retains the M1b scalar frontend and adds a custom-vector decode path. Vector instructions enter an instruction queue and execute independently; results retire in order through a ROB before becoming visible in the vector register file.
+
+```text
+                         ID dispatch
+                            │
+                            ▼
+                   ┌────────────────┐   lane 0..3    ┌──────────┐
+          vregs ◀──│ ROB retire     │◀── 128bit ────│ Execute  │
+            ▲      └────────────────┘                └─────▲────┘
+            │             ▲                                  │
+            └─ scoreboard ┘        instruction queue (4) ────┘
+                                       ▲
+                                       │ enqueue and release
+                                     ID
+```
+
+The combined queue/ROB budget is four entries. RAW and WAW dependencies are tracked by the scoreboard, while bidirectional memory barriers preserve program order between scalar and vector accesses to the shared data memory.
+
+### Command-stream controller
+
+M3 adds a job controller without adding a separate computation datapath. Software writes a six-word matvec descriptor and issues `VSTART`; hardware then fetches the descriptor, generates vector micro-operations, waits for retirement, and sets the `done` flag.
+
+```text
+                         VSTART
+                            │
+                      ┌─────▼─────┐
+       descriptor dmem ─▶│  J_FETCH  │  read six descriptor words
+                      └─────┬─────┘
+                            ▼
+                      ┌──────────┐
+                      │  J_GEN   │  emit VXOR / VLE / VMAC / VRED
+                      └─────┬────┘
+                            ▼
+                 M2 instruction queue
+                            │
+                            ▼
+                 M2 backend / ROB / dmem
+                            │
+                      ┌─────▼─────┐
+                      │  J_FLAG   │  write done=1 after drain
+                      └───────────┘
+```
+
+Each matvec row is lowered to the following micro-operation sequence:
+
+```text
+VXOR v3, v3, v3
+for each 4-element chunk:
+    VLE  v1, W[row, chunk]
+    VLE  v2, x[chunk]
+    VMAC v3, v1, v2
+VRED v3 -> y[row]
+```
+
+`VRED` is an internal micro-operation with no ISA encoding. It reduces four 32-bit lanes with wraparound addition and writes one output word. The job uses `v1`–`v3` as scratch registers; `v0` and `v4`–`v7` remain untouched.
+
+### Instruction and descriptor contracts
+
+The m2s/m2 scalar subset contains 13 RV32I instructions—`ADD`, `SUB`, `AND`, `OR`, `XOR`, `SLT`, `ADDI`, `LUI`, `LW`, `SW`, `BEQ`, `BNE`, and `JAL`—plus RV32M `MUL`. `MUL` uses opcode `0110011`, `funct7=0000001`, and `funct3=000`; the result is the low 32 bits of `rs1 × rs2`, with wraparound and no flags. m0/m1/m3 remain on the 13-instruction RV32I subset.
+
+The vector backend implements four custom-0 instructions:
+
+| `funct3` | Instruction | Operation |
+| --- | --- | --- |
+| `000` | `VLE32 vd, imm(rs1)` | Load four contiguous 32-bit words into `vd[0..3]` |
+| `001` | `VSE32 vs, imm(rs1)` | Store `vs[0..3]` to four contiguous 32-bit words |
+| `010` | `VMAC vd, vs1, vs2` | `vd[i] += vs1[i] * vs2[i]` with 32-bit wraparound |
+| `011` | `VXOR vd, vs1, vs2` | `vd[i] = vs1[i] ^ vs2[i]`; `VXOR vd,vd,vd` clears the register |
+
+All four use custom-0 opcode `7'b0001011`. Lane 0 occupies the least-significant 32 bits, and `v0` is not hardwired to zero. Full field layouts are documented in the [M2 cycle observation](docs/m2-cycle-observation.md).
+
+M3 descriptors contain six consecutive 32-bit words:
+
+| Word | Field | Meaning |
+| --- | --- | --- |
+| 0 | `in_base` | Byte address of input `x` |
+| 1 | `w_base` | Byte address of row-major weight matrix `W` |
+| 2 | `out_base` | Byte address of output `y` |
+| 3 | `K` | Elements per row; `K >= 4` and divisible by four |
+| 4 | `R` | Row count; `R >= 1`, not necessarily divisible by four |
+| 5 | `done` | Software writes 0; hardware writes 1 on completion |
+
+Addresses are byte addresses and must be word-aligned. `R=0` is supported as an empty-job control case that completes without generating compute micro-operations.
+
+`VSTART` uses custom-0 opcode `7'b0001011`, `funct3=100`, and an I-type layout with `rd=0`. The descriptor byte address is `D = rs1 + sign_extend(imm12)`. For a matvec job, the micro-operation count is `M = R × (2 + 3K/4)`; if `VSTART` issues at edge `E0`, the completion edge is `F = E0 + 7 + 6M`.
+
+## Measured results
+
+All numbers below come from Verilator simulation. Cycle counts use the same architectural completion criterion across configurations: the first cycle at which registers, vector registers, and data memory match the expected terminal state.
+
+### Scalar pipeline comparison
+
+The same `tb/hex/loop.hex` program is used across configurations:
+
+| Configuration | Cycles | Tests | Observation |
+| --- | ---: | ---: | --- |
+| M0 single-cycle | **16** | 15 | One instruction per cycle |
+| M1a full stall | **42** | 22 | 16 baseline + 4 fill + 14 pre-terminal stalls + 4×2 branch-flush cycles |
+| M1b forwarding | **28** | 26 | 16 baseline + 4 fill + 4×2 branch-flush cycles; no data stalls |
+| M2 decoupled backend | **28** | 46 | Identical scalar cycle behavior to M1b |
+| m2s scalar-only tier | **28** | 35 | Same scalar cycle behavior as M1b and m2 |
+| M3 command stream | **28** | 56 | Reuses the same scalar cycle assertions |
+
+`loop.hex` contains 17 dynamic instructions. The 16-cycle figure is the architectural completion point after the last register write; the final non-writing `BNE` and entry into the self-loop complete at cycle 17. The M0 tests retain both measurements.
+
+M1b removes **14 measured pre-terminal stall bubbles** relative to M1a. M1a's higher cycle count reflects pipeline fill and hazard stalls; pipelining's benefit is a shorter critical path, which Verilator does not measure as clock frequency.
+
+### Decoupling evidence
+
+- **M2 decoupling probe:** 16 cycles measured versus a 22-cycle serialized upper bound, absorbing 6 cycles of independent scalar work.
+- **M3 job-level decoupling:** 136 cycles measured for a 4×4 matvec job with eight independent scalar `ADDI` instructions, versus a 144-cycle serialized upper bound.
+
+These figures quantify overlap under the current scheduling policy. Frequency, power, and area are outside the simulation measurement scope.
+
+### Parameterized-tier dot-product comparison
+
+The same 16-element int32 dot-product kernel runs in m2s and m2 with identical input data and the same result address. Both produce **816** at `dmem[32]`.
+
+| Tier | Program | Cycles | Dynamic instructions | IPC |
+| --- | --- | ---: | ---: | ---: |
+| m2s | `dot16_scalar.hex` | **182** | 134 | 0.736 |
+| m2 | `dot16_vector.hex` | **92** | 43 | 0.467 |
+
+The measured cycle-count ratio is **182 / 92 ≈ 1.98×**. It comes from fewer dynamic instructions and decoupled overlap, not lane parallelism: the vector backend processes one lane per cycle, so its VMAC throughput is the same 1 MAC/cycle as the scalar single-cycle `MUL`. The vector tier's lower IPC reflects four-lane instruction occupancy and scoreboard stalls; total kernel cycles are the comparison metric.
+
+Full programs, exact `N−1`/`N` bracketing, cycle accounting, and reproduction commands are in the [tier-2 cycle comparison](docs/s2-cycle-comparison.md).
+
+Full cycle tables, micro-operation issue edges, stall windows, and reproduction commands are available in:
+
+- [M1 cycle comparison](docs/m1-cycle-comparison.md)
+- [M2 cycle observation](docs/m2-cycle-observation.md)
+- [M3 cycle observation](docs/m3-cycle-observation.md)
+- [Tier-2 parameterized cycle comparison](docs/s2-cycle-comparison.md)
+
+## Quick start
+
+### Requirements
+
+Verified environment:
+
+- WSL2 Ubuntu 22.04 or a comparable Linux environment
+- Verilator 5.028
+- cocotb 1.9.2
+- Python 3.10.12
+- GNU Make
+- C++ build tools and the Verilator development prerequisites
+
+On Debian/Ubuntu, install the required packages:
+
+```bash
+sudo apt update
+sudo apt install -y git make g++ perl python3 python3-dev python3-pip
+sudo apt install -y autoconf flex bison help2man
+python3 -m pip install cocotb==1.9.2
+```
+
+Install Verilator from source to reproduce the verified 5.028 build:
+
+```bash
+git clone --branch v5.028 --depth 1 https://github.com/verilator/verilator.git
+cd verilator
+autoconf
+./configure --prefix=/usr/local
+make -j"$(nproc)"
+sudo make install
+cd ..
+```
+
+The commands above are a setup recipe, not a promise that every distribution provides identical package names. Use an isolated Python environment if your system restricts package installation.
+
+### Clone and simulate
+
+```bash
+git clone https://github.com/Caden-1224/LoomNPU.git
+cd LoomNPU/tb
+```
+
+Run a complete configuration:
+
+```bash
+make CORE=m0     # 15 tests
+make CORE=m1a    # 22 tests
+make CORE=m1b    # 26 tests
+make CORE=m2     # 46 tests
+make CORE=m2s    # 35 tests
+make CORE=m3     # 56 tests
+```
+
+Run a focused test:
+
+```bash
+make CORE=m1b TESTCASE=test_loop_accumulate
+make CORE=m2 TESTCASE=test_decouple_probe
+make CORE=m2s TESTCASE=test_dot16_scalar
+make CORE=m2  TESTCASE=test_dot16_vector
+make CORE=m3 TESTCASE=test_job_decouple
+make CORE=m3 TESTCASE=test_post_job_vec
+```
+
+Each configuration uses an isolated `sim_build/<core>` directory, preventing stale Verilator binaries from contaminating cross-configuration comparisons.
+
+### Waveform inspection
+
+The testbench enables VCD tracing. After a run, inspect `dump.vcd` to observe:
+
+- pipeline `valid`, bubble, flush, and stall behavior;
+- forwarding paths and load-use stalls;
+- vector queue occupancy, scoreboard state, ROB retirement, and lane timing;
+- M3 descriptor fetch, job FSM transitions, micro-operation generation, and `done` writeback.
+
+## Repository layout
+
+```text
+rtl/
+  core_top.sv             M0 single-cycle baseline
+  core_m1.sv              M1 five-stage pipeline (FORWARD=0/1)
+  core_m2.sv              M2 decoupled vector backend + VECTOR_EN tiers (m2/m2s)
+  core_m3.sv              M3 command-stream controller
+tb/
+  Makefile                Configuration selection and isolated build directories
+  common.py               Shared clock, reset, hex loading, and assertion helpers
+  test_m0.py              15 single-cycle tests
+  test_m1a.py             22 full-stall pipeline tests
+  test_m1b.py             26 forwarding pipeline tests
+  test_m2.py              46 decoupled vector backend tests
+  test_m2s.py             35 scalar-only tier tests
+  test_m3.py              56 command-stream tests
+  hex/                    64 hand-written programs with line-by-line assembly
+docs/
+  m1-cycle-comparison.md   Three-core cycle comparison and bubble accounting
+  m2-cycle-observation.md  Vector timing, decoupling, and stall behavior
+  m3-cycle-observation.md  Descriptor, job cycle model, and command-stream traces
+  s2-cycle-comparison.md   Parameterized-tier dot-product cycles and speedup accounting
+  adr/                     Architectural decision records
+GLOSSARY.md                Canonical hardware and project terminology
+```
+
+## Verification methodology
+
+- **Architectural observation seam:** tests observe top-level clocks, reset, `pc`, register files, and memory arrays.
+- **No implementation-coupled assertions:** stall, bubble, flush, queue, and scoreboard behavior is inspected through waveforms rather than asserted as microarchitectural state.
+- **Exact-cycle bracketing:** focused timing tests check that the terminal state is incomplete at `N−1` and complete at `N`.
+- **Deterministic fixtures:** programs are hand-encoded with documented presets, expected state, and cycle derivation.
+- **Reproducible evidence:** documented results come with simulation commands, cycle models, and fixture-level expected state.
+- **Annotated RTL:** module and pipeline-stage comments explain the hardware rationale in Chinese while preserving standard English microarchitecture terms.
+
+## Roadmap
+
+The current M0–M3 and tier-2 scope is complete. Planned follow-up work includes:
+
+1. **Bare-metal software stack** — C runtime, descriptor submission and completion handling, int8 kernel library, and end-to-end MNIST MLP deployment.
+2. **Optional FPGA bring-up** — synthesis, timing closure, block RAM integration, and validation on a Tang Nano 20K board.
+
+## Documentation
+
+- [M1 cycle comparison](docs/m1-cycle-comparison.md)
+- [M2 decoupled vector backend](docs/m2-cycle-observation.md)
+- [M3 command-stream execution](docs/m3-cycle-observation.md)
+- [Tier-2 parameterized cycle comparison](docs/s2-cycle-comparison.md)
+- [Hex fixture guide](tb/hex/README.md)
+- [Glossary](GLOSSARY.md)
+- [Custom vector encoding decision](docs/adr/0001-custom-vector-encoding.md)
+- [Command-stream architecture decision](docs/adr/0002-command-stream-execution.md)
+- [Parameterized tiers and MUL baseline decision](docs/adr/0003-parameterized-tiers-mul-baseline.md)
+
+## Scope and limitations
+
+- m0/m1/m3 use a 13-instruction RV32I subset. m2s/m2 add only RV32M `MUL`; `MULH`, division, and remainder are not implemented.
+- Interrupts, exceptions, CSRs, `JALR`, and shift instructions are not implemented.
+- The vector extension is a compact custom encoding and is not RVV 1.0 compatible.
+- The m2s/m2 comparison is a cycle-count ratio for one dot-product kernel, not a frequency, power, or area result.
+- M3 jobs generate micro-operations in drain-serial order, favoring deterministic cycle behavior over overlap within a job.
+- Completion is detected by polling `done`; with the current coarse memory barrier, the polling load is released only after job completion.
+- Invalid `K`/`R` values do not raise traps. The 8-bit counters and 256-word memories are deliberate implementation boundaries.
+- Verilator results are cycle-accurate simulation data, not frequency, power, or area measurements.
+- The repository does not yet include a `LICENSE` file. Confirm permission with the author before redistribution or reuse beyond applicable legal exceptions.
+
+## References and attribution
+
+- **Primary architectural reference:** [Google Coral NPU](https://github.com/google-coral/coralnpu), Apache-2.0 — dispatch/execute separation, instruction queue, scoreboard, ROB, and configuration-oriented organization.
+- **Command-stream references:** ARM Ethos-U and NVIDIA NVDLA — descriptor submission and autonomous job execution concepts.
+- **Driver study reference:** Rockchip RKNPU — real-world NPU job submission and driver organization.

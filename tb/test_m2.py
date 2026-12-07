@@ -1426,3 +1426,81 @@ async def test_decouple_probe(dut):
     check_vregs(dut, vregs_final)
     check_dmem(dut, {0: 6, 1: 8, 2: 10, 3: 12})
     check_regs(dut, regs_final)
+
+
+# ---------------------------------------------------------------------------
+# 共享标量 ISA：MUL smoke（与 m2s 同一指令字、同一架构期望）
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_mul_smoke(dut):
+    """mul_basic.hex：加向量档同样实现 MUL，7×9=63，N=7。
+
+    与 m2s 定向共用同一 fixture；零停顿，d3 在 e7 写回 x3。这证明两档
+    共享标量 ISA，公平点积基线不是纯标量档独有。
+    """
+    await boot(dut, "mul_basic.hex")
+    await run_cycles(dut, 6)
+    assert read_reg(dut, 3) == 0, "第 6 拍 x3 不应已写回"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 7, 2: 9, 3: 63})
+
+
+@cocotb.test()
+async def test_dot16_vector(dut):
+    """同一 16 元素点积的加向量形态（dot16_vector.hex）：N=92。
+
+    数据、dmem[32] 输出地址与 0x11111111 哨兵和 m2s 完全一致；golden 同为
+    816。v3 是四个 lane 跨 4 轮的累加 {200,208,208,200}，不是逐 chunk 和，
+    也不是归约后的单个标量。动态指令数 43 = 4 + 1 + 4×7 + 1 + 4 + 3 + 1 + 1。
+    VCD 核对四轮 VMAC 退休沿 e25/e42/e59/e76，首轮后稳态间隔 17 拍；
+    VSE 在 e78..e81 逐 lane 写 scratch，LW 被 pending barrier 钉住，归约
+    ADD 链在 e90/e91/e92 写回，SW 同沿 e92 写 dmem[32]。周期口径是架构
+    状态首次齐全，N=92。第 42 条动态指令 SW 的无停顿 MEM 写沿为 42+3=45；
+    39 个 id_vec_stall 中 3 个与 ex_taken 同沿，按 flush 优先只计分支决议，
+    额外向量停顿为 36；另有 5 个 memory barrier 与 3 次 taken 共 6 拍冲刷，
+    所以 N=45+36+5+6=92。与 ≈93 的手算参考相差 1 拍，以 cocotb 架构状态
+    探针实测的 SW 写沿为准。
+    标量 N=182，周期数比 182/92≈1.98×；逐 lane 后端 MAC 吞吐也是
+    1 MAC/拍，并非 lane 并行。加速来自动态指令数 134→43 的削减与解耦
+    重叠，IPC 43/92≈0.47 反而低于标量 134/182≈0.74，不是本对比的卖点。
+    """
+    from common import boot as boot_keep_mem
+
+    golden = sum((i + 1) * (16 - i) for i in range(16))
+    assert golden == 816
+    for i in range(40):
+        dut.dmem[i].value = 0
+    for i in range(16):
+        dut.dmem[i].value = i + 1
+        dut.dmem[16 + i].value = 16 - i
+    dut.dmem[33].value = 0x11111111
+    await boot_keep_mem(dut, "dot16_vector.hex")
+
+    await run_cycles(dut, 76)
+    check_vregs(dut, {
+        0: 0,
+        3: 0x000000C8000000D0000000D0000000C8,
+        4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    await run_cycles(dut, 15)
+    assert read_reg(dut, 10) == 616, "第 91 拍只完成前两次归约"
+    assert int(dut.dmem[32].value) == 0, "第 91 拍 dmem[32] 不应已写入"
+    await run_cycles(dut, 1)
+    check_regs(dut, {1: 64, 2: 128, 4: 0, 5: 144,
+                     6: 200, 7: 208, 8: 208, 9: 200, 10: 816})
+    check_vregs(dut, {
+        0: 0,
+        1: 0x000000100000000F0000000E0000000D,
+        2: 0x00000001000000020000000300000004,
+        3: 0x000000C8000000D0000000D0000000C8,
+        4: 0, 5: 0, 6: 0, 7: 0,
+    })
+    check_dmem(dut, {32: 816, 33: 0x11111111,
+                     36: 200, 37: 208, 38: 208, 39: 200})
+
+    await run_cycles(dut, 10)
+    check_regs(dut, {1: 64, 2: 128, 4: 0, 5: 144,
+                     6: 200, 7: 208, 8: 208, 9: 200, 10: 816})
+    check_dmem(dut, {32: 816, 33: 0x11111111,
+                     36: 200, 37: 208, 38: 208, 39: 200})

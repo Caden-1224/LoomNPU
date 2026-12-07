@@ -5,8 +5,8 @@
 // 向量指令在 ID 级发射进指令队列后，标量前端立刻继续取指执行，不等待向量
 // 完成；后端按序消费队列、逐 lane 执行，结果经 ROB 按序退休。标量前端与
 // 向量后端的耦合点只有三个：ID 的发射口、记分板（vreg 级 RAW/WAW 同步）、
-// dmem（双向 memory barrier，M2 03 票）。02 票落 VLE32 通路，03 票加
-// VSE32（存储退休不写 vregs）与 dmem 保序，数据流如下：
+// dmem（双向 memory barrier）。向量后端分步形成 VLE32 载入、VSE32 存储
+// （存储退休不写 vregs）与 dmem 保序能力，数据流如下：
 //
 //   imem → IF → ID ─┬─→ EX → MEM → WB → regs     标量五级（M1b 规则固化）
 //                   │ 发射 vec_issue
@@ -21,12 +21,12 @@
 //
 // 解耦的关键在发射：向量指令进队列的那一拍，ID/EX 只注入一个 bubble，
 // pc 与 IF/ID 照常前进，后面的标量指令继续在五级里走。向量结果先压 ROB，
-// 排到队头才写 vregs；记分板让后续向量指令在 ID 等这个写回。03 票起支持
-// VLE32（funct3=000）与 VSE32（funct3=001），04 票补齐 VMAC（010）与
-// VXOR（011）——四条指令共用同一队列/ROB/记分板通路。VSE 的退休不写
-// vregs、不碰记分板（is_store 条目只弹 ROB），并随双向 barrier 与标量
-// 访存保持 dmem 程序序；VMAC/VXOR 是纯计算，不访存、与标量完全重叠，
-// 但依赖链上的向量指令仍按记分板在 ID 串行（04 票 RAW/WAW 探针量化）。
+// 排到队头才写 vregs；记分板让后续向量指令在 ID 等这个写回。后端支持
+// VLE32（funct3=000）、VSE32（funct3=001）、VMAC（010）与 VXOR（011），
+// 四条指令共用同一队列/ROB/记分板通路。VSE 的退休不写 vregs、不碰记分板
+// （is_store 条目只弹 ROB），并随双向 barrier 与标量访存保持 dmem 程序序；
+// VMAC/VXOR 是纯计算，不访存、与标量完全重叠，但依赖链上的向量指令仍按
+// 记分板在 ID 串行，RAW/WAW 停顿由定向测试量化。
 //
 // 标量前端仍是五级流水，相邻指令在不同级重叠执行，同一时刻最多五条在飞：
 //
@@ -45,6 +45,11 @@
 // load-use interlock 全部无条件生效——纯标量程序在 M2 与 M1b 上必须逐拍
 // 一致（loop.hex 均为 28 拍），这是本核不改写标量时序的强断言。
 //
+// 参数化两档：VECTOR_EN=1 生成加向量档 m2，VECTOR_EN=0 生成纯标量档 m2s。
+// 两档共享同一份标量译码、五级流水与 MUL，唯一差别是 elaboration 期是否
+// 保留向量后端。generate 不是运行时开关：g_novec 下队列/记分板/ROB/FSM 的
+// 驱动逻辑整块不参与综合，custom-0 也退化为未知 opcode。
+//
 // ponytail: 整文件复制 core_m1.sv 再固化 M1b 规则，是 M2 最大的刻意近路：
 // 天花板是标量前端的任何修复都要在两个 RTL 文件同步（漏一处就会让 m2 与
 // m1b 周期不一致）。升级路径：标量前端再要改动时，先把共用部分抽成 include
@@ -62,7 +67,9 @@
 // 惩罚（目标指令比理想顺序流晚 2 拍进 EX）。这是刻意简化：EX 决议组合路径
 // 短、逻辑直白。升级路径是 ID 级提前决议或分支预测，M2 不做。
 // ============================================================================
-module core_top (
+module core_top #(
+    parameter logic VECTOR_EN = 1'b1
+) (
     input  logic clk,
     input  logic rst
 );
@@ -76,7 +83,9 @@ module core_top (
     // lane 打包约定（全 M2 通用）：lane i 占 vregs[v][32*i +: 32]，lane 0 是
     // 最低 32 位、对应 dmem 低地址字；128bit 期望值 =
     // d[3]<<96 | d[2]<<64 | d[1]<<32 | d[0]。
-    // 写入口只有一条：ROB 队头退休（retire）时写回（02 票起）；复位清零。
+    // 写入口只有一条：ROB 队头退休（retire）时写回；复位清零。
+    // m2s 没有向量写口，vregs 仅为保持 cocotb 层次化观测接口稳定而保留声明；
+    // g_novec 不驱动它，m2s 测试也从不读取它。
     logic [127:0] vregs [0:7];
 
     // 指令 ROM：256 字，字寻址。pc 是字节地址，所以用 pc[9:2] 取字索引
@@ -127,7 +136,7 @@ module core_top (
         logic        is_bne;
         logic        is_jal;
         logic        alu_use_imm; // ALU 的 B 口选 imm 而不是 rs2_v
-        logic [2:0]  alu_op;
+        logic [3:0]  alu_op;
     } id_ex_t;
 
     // EX/MEM：EX 算出的 ALU 结果（或访存地址）+ 待写入 dmem 的 store data。
@@ -173,7 +182,7 @@ module core_top (
     //     一拍处理一个 lane；lane 3 完成的同一沿把结果压入 ROB、弹出队列。
 
     // 队列条目：op + 寄存器编号 + 字地址。op 直接存 funct3 编码：
-    // 000 = VLE32、001 = VSE32（02/03 票）、010 = VMAC、011 = VXOR（04 票）。
+    // 000 = VLE32、001 = VSE32、010 = VMAC、011 = VXOR。
     localparam logic [2:0] OP_VLE  = 3'd0;
     localparam logic [2:0] OP_VSE  = 3'd1;
     localparam logic [2:0] OP_VMAC = 3'd2;
@@ -227,6 +236,12 @@ module core_top (
     logic [1:0] lane_cnt;
     logic [127:0] work, work_next;
 
+    // 双向 memory barrier 的计数与组合门。声明留在模块级，保证 m2 的 VCD
+    // 路径不随 generate 分支改名；g_novec 下这些信号没有驱动，也没有读者。
+    logic [2:0] pending_vec_mem, pending_vec_mem_next;
+    logic       id_vec_is_mem;
+    logic       mem_gate_open, be_head_is_mem, be_gate_open;
+
     // ---- IF 级：取指 + PC 更新 --------------------------------------------
     // 指令 ROM 组合读：本拍 pc 指向哪条，if_instr 就是哪条。pc 的更新
     // （+4 / 保持 / 跳转目标）统一放在时序块的末尾按优先级决定。
@@ -247,14 +262,16 @@ module core_top (
 
     // ALU 操作码：在 ID 级译出、随 ID/EX 带到 EX 级。把「做什么运算」与
     // 「操作数是谁」分开锁存，EX 级就只剩一个纯组合 ALU。
-    localparam logic [2:0] ALU_ADD = 3'd0;
-    localparam logic [2:0] ALU_SUB = 3'd1;
-    localparam logic [2:0] ALU_AND = 3'd2;
-    localparam logic [2:0] ALU_OR  = 3'd3;
-    localparam logic [2:0] ALU_XOR = 3'd4;
-    localparam logic [2:0] ALU_SLT = 3'd5;
-    localparam logic [2:0] ALU_LUI = 3'd6;  // 结果 = 立即数
-    localparam logic [2:0] ALU_JAL = 3'd7;  // 结果 = 自身 pc + 4（链接值）
+    // 0–7 沿用 M0/M1 编码，MUL 追加为 8，因此 opcode 字段需 4bit。
+    localparam logic [3:0] ALU_ADD = 4'd0;
+    localparam logic [3:0] ALU_SUB = 4'd1;
+    localparam logic [3:0] ALU_AND = 4'd2;
+    localparam logic [3:0] ALU_OR  = 4'd3;
+    localparam logic [3:0] ALU_XOR = 4'd4;
+    localparam logic [3:0] ALU_SLT = 4'd5;
+    localparam logic [3:0] ALU_LUI = 4'd6;  // 结果 = 立即数
+    localparam logic [3:0] ALU_JAL = 4'd7;  // 结果 = 自身 pc + 4（链接值）
+    localparam logic [3:0] ALU_MUL = 4'd8;  // 低 32 位乘积（回绕）
 
     // 译码输出（全部在 ID 级组合产生，下一拍随 ID/EX 锁存）。
     logic [31:0] id_imm;
@@ -266,13 +283,13 @@ module core_top (
     logic        id_is_bne;
     logic        id_is_jal;
     logic        id_alu_use_imm;
-    logic [2:0]  id_alu_op;
+    logic [3:0]  id_alu_op;
     // 本指令是否真的把 rs1/rs2 当源寄存器用。这组信号只给 hazard 检测用：
     // LUI/JAL 的 [19:15]/[24:20] 字段是 rd 不是 rs，若不加区分就会误停顿。
     logic        id_uses_rs1;
     logic        id_uses_rs2;
 
-    // 向量译码（M2 02/03/04 票）：custom-0 + funct3 选指令：
+    // 向量译码：custom-0 + funct3 选指令：
     // 000=VLE32、001=VSE32、010=VMAC、011=VXOR。字段按各指令布局复用：
     //   VLE32 I-type：[19:15]=rs1 基址、[11:7]=vd；
     //   VSE32 S-type：[19:15]=rs1 基址、[24:20]=vs（存储数据源）；
@@ -323,7 +340,9 @@ module core_top (
             end
 
             // R-type：funct7+funct3 共同决定运算。ADD/SUB 的 funct3 相同，
-            // 靠 funct7 的 bit30 区分——位序与 M0 相同。
+            // 靠 funct7 的 bit30 区分——位序与 M0 相同。MUL 是 RV32M 最小
+            // 子集唯一新增指令：它让 m2s/m2 有同一条公平标量点积基线；只补
+            // MUL 是 int32 点积的最小充分集，MULH/DIV/REM 都不在本核范围。
             7'b0110011: begin
                 id_uses_rs1 = 1'b1;
                 id_uses_rs2 = 1'b1;
@@ -335,6 +354,7 @@ module core_top (
                     {7'b0000000, 3'b110}: id_alu_op = ALU_OR;
                     {7'b0000000, 3'b100}: id_alu_op = ALU_XOR;
                     {7'b0000000, 3'b010}: id_alu_op = ALU_SLT;
+                    {7'b0000001, 3'b000}: id_alu_op = ALU_MUL;
                     // 未支持的 funct 组合：不写回（与 M0 一致）。
                     default: id_wb_en = 1'b0;
                 endcase
@@ -402,10 +422,10 @@ module core_top (
             // （LUI/JAL 伪字段同款坑）——uses 全保持 0。
             // valid 门是必须的：复位释放前 IF/ID 里可能残留指令字。
             7'b0001011: begin
-                if (if_id.valid && (id_vec_op == OP_VLE ||
-                                    id_vec_op == OP_VSE ||
-                                    id_vec_op == OP_VMAC ||
-                                    id_vec_op == OP_VXOR)) begin
+                if (VECTOR_EN && if_id.valid && (id_vec_op == OP_VLE ||
+                                                 id_vec_op == OP_VSE ||
+                                                 id_vec_op == OP_VMAC ||
+                                                 id_vec_op == OP_VXOR)) begin
                     id_is_vec   = 1'b1;
                     id_uses_rs1 = (id_vec_op == OP_VLE) ||
                                   (id_vec_op == OP_VSE);
@@ -429,7 +449,7 @@ module core_top (
     // 接不到它。一个容易忽略的细节：常说「WB 生效沿之后寄存器堆已是新值，
     // ID 组合读天然最新」，但那只对距离 ≥4 成立——距离 3 的 ID 读发生在
     // 写回沿之前。教科书用「寄存器堆写前半拍、读后半拍」补这一拍，本设计
-    // 刻意不做半拍 tricks（M1 02 票契约），所以在 ID 读这一处显式旁路：命中
+    // 刻意不做半拍 tricks，所以在 ID 读这一处显式旁路：命中
     // MEM/WB 的 wb_data 就直接送进 ID/EX 锁存器。它补的是 ID 读的同沿
     // 可见性，不是第三条 EX forwarding 路径；若命中更年轻的 EX/MEM 生产者，
     // 下一拍 EX 入口的 mux 会覆盖这里的值。
@@ -516,6 +536,14 @@ module core_top (
     logic id_vec_stall, id_stall, vec_issue;
     logic [3:0] vec_inflight;
 
+    // 向量后端与标量流水之间的耦合线。声明留在模块级、驱动按档位放置：
+    // g_vec 计算真实发射/停顿与 VSE 写口，g_novec 全部 tie 0，主 always_ff
+    // 只引用这些线，不需要知道当前 elaboration 出的是哪一档。
+    logic        id_mem_barrier;
+    logic        vec_dmem_we;
+    logic [7:0]  vec_dmem_waddr;
+    logic [31:0] vec_dmem_wdata;
+
     // 记分板命中：要用的 vreg 还有未退休写。按 op 查不同的位——
     //   VLE：查目的 vd（RAW 读旧值与 WAW 都由这一位挡住——单后端按序完成
     //        时 WAW 本来不会错序，但让第二条在发射口等，记分板语义最直白）；
@@ -523,64 +551,12 @@ module core_top (
     //   VMAC/VXOR：查两源 + 目的。vs1/vs2 是 RAW（后端执行时读 vregs 要读
     //        架构值），vd 是 WAW（vd 同时是累加器输入，所以这里也是 RAW 的
     //        一部分：VMAC 的 vd += ... 读旧 vd 也必须等旧写退休）。
-    assign vec_sb_hit = id_is_vle ? scoreboard[id_vd] :
-                        id_is_vse ? scoreboard[id_vs2] :
-                        (id_is_vmac || id_is_vxor) ?
-                            (scoreboard[id_vs1] || scoreboard[id_vs2] ||
-                             scoreboard[id_vd]) : 1'b0;
-
-    // 发射预算 = 队列 + ROB 的总在飞条数 ≤ 4。为什么不只看队列满：一条
-    // 指令从队列弹出时结果正压进 ROB，若只看 q_count，会在「4 条在飞、
-    // 3 条已完成未退休」时再放行第 5 条，ROB 溢出。合并预算让 ROB 永不
-    // 溢出（q+rob ≤ 4 是不变式），后端因此不需要 ROB-full 等待态。
-    // ponytail: 合并预算使有效窗口是 4 而不是队列 4 + ROB 4；升级路径是
-    // 两个结构各自查满（队列满停前端、ROB 满停后端），需要给后端加
-    // ROB-full 等待态，M2 不做。
-    assign vec_inflight = {1'b0, q_count} + {1'b0, rob_count};
-    assign vec_budget_full = (vec_inflight >= 4'd4);
-
-    // 基址冒险：rs1 的生产者还在 ID/EX 或 EX/MEM，地址会算错。对这两段
-    // 全停顿；生产者进 MEM/WB 后由 ID 旁路接住（距离 3 不停）。wb_hit 已
-    // 含 rd!=0，rs1=x0 天然不命中。id_uses_rs1 门把 VMAC/VXOR 排除在外：
-    // 它们的 [19:15] 是向量号 vs1，不是标量基址，否则会撞上同号标量生产者
-    // 白停几拍。
-    // ponytail: 基址冒险用全停顿而不是 ID 级三选一 forwarding mux，因为
-    // 向量地址只在 ID 用一次、不进 EX，建 mux 不值得。升级路径：若停顿
-    // 在周期证据里变贵，再把 EX 入口的两条 forwarding 复制到 ID。
-    assign vec_addr_hazard = id_is_vec && id_uses_rs1 &&
-        (wb_hit(id_ex.valid, id_ex.wb_en, id_ex.rd, if_id.instr[19:15]) ||
-         wb_hit(ex_mem.valid, ex_mem.wb_en, ex_mem.rd, if_id.instr[19:15]));
-
-    assign id_vec_stall = id_is_vec &&
-                          (vec_sb_hit || vec_budget_full || vec_addr_hazard);
-
-    // ---- 双向 memory barrier · 规则 1：标量访存等向量访存退休（03 票）----
-    // dmem 只有一个写口，标量 MEM 级的 SW 与后端 VSE 不得同沿写；读也必须
-    // 看到程序序上更早的写。标量方向用 pending_vec_mem 计数：VLE/VSE 发射
-    // 沿 +1、退休沿 -1（同沿既发既退净变化由 pending_vec_mem_next 统一算）。
-    // 标量 LW/SW 在 ID 看到它非零就停——与 load-use 同一套冻结机制，排在
-    // 后面的标量指令一起等。计数器只挡标量访存，不挡向量指令：向量之间
-    // 靠队列按序，本来就按程序序。
-    //
-    // valid 门不可省：flush 只清 IF/ID 的 valid 而保留 instr，若一条错误
-    // 路径的 LW 字残留、恰好撞上 pending≠0，就会在气泡上错误地冻结 pc。
-    //
-    // ponytail: 全量 barrier 粗但正确——任何标量访存都等全部向量访存，
-    // 不按地址区分。升级路径是地址重叠检测（只挡真冲突），M2 不做。
-    logic [2:0] pending_vec_mem, pending_vec_mem_next;
-    logic       id_vec_is_mem, id_mem_barrier;
-    assign id_vec_is_mem = id_is_vle || id_is_vse;
-    assign id_mem_barrier = if_id.valid && (id_mem_read || id_mem_write) &&
-                            (pending_vec_mem != 3'd0);
-
     assign id_stall = id_load_use || id_vec_stall || id_mem_barrier;
 
     // 发射成功 ≠ 停顿：vec_issue 只让 ID/EX 拿 bubble，pc 与 IF/ID 照常
     // 前进（下一条指令继续取指）。冲刷优先于发射：taken 分支同拍必须杀死
     // 错误路径上的向量指令——它不得进队列、不得置记分板（与 M1「flush
     // 优先于 stall」同源）。
-    assign vec_issue = id_is_vec && !id_stall && !ex_taken;
-
     // ---- EX 级：forwarding 选路 + ALU + 分支 / JAL 决议 + 访存地址计算 ----
     // M2（继承 M1b）的两条 forwarding 路径都在 EX 入口：ALU、分支比较、访存地址与 store data
     // 统一用选路后的 ex_rs1_v / ex_rs2_v，一条路径覆盖所有消费者。
@@ -603,6 +579,10 @@ module core_top (
     // 操作数已是最新值，决议时机与 2 拍冲刷惩罚都不变。
     logic [31:0] ex_rs1_v, ex_rs2_v;
     logic [31:0] ex_op_b, ex_result, ex_target;
+    logic [31:0] ex_mul_prod;
+    // 显式 32bit 中间量锁死乘积宽度；低 32 位位模式与有符号/无符号解释
+    // 无关（MULH 才区分符号，本核不做），所以不需要 $signed。
+    assign ex_mul_prod = ex_rs1_v * ex_op_b;
     logic        ex_taken;
     logic        ex_fwd_rs1_exmem, ex_fwd_rs1_memwb;
     logic        ex_fwd_rs2_exmem, ex_fwd_rs2_memwb;
@@ -635,8 +615,9 @@ module core_top (
             ex_rs2_v = id_ex.rs2_v;
     end
 
+    assign ex_op_b = id_ex.alu_use_imm ? id_ex.imm : ex_rs2_v;
+
     always_comb begin
-        ex_op_b = id_ex.alu_use_imm ? id_ex.imm : ex_rs2_v;
         case (id_ex.alu_op)
             ALU_ADD: ex_result = ex_rs1_v + ex_op_b;
             ALU_SUB: ex_result = ex_rs1_v - ex_op_b;
@@ -647,6 +628,9 @@ module core_top (
             ALU_SLT: ex_result = ($signed(ex_rs1_v) < $signed(ex_op_b)) ? 32'd1 : 32'd0;
             ALU_LUI: ex_result = id_ex.imm;
             ALU_JAL: ex_result = id_ex.pc + 32'd4;
+            // ponytail: MUL 在 EX 单拍完成；天花板是仿真不建模乘法器时序。
+            // 升级路径是多周期 busy 握手或流水化 MUL，上板/频率结论时才值得。
+            ALU_MUL: ex_result = ex_mul_prod;
             default: ex_result = 32'd0;
         endcase
     end
@@ -676,7 +660,7 @@ module core_top (
     //           lane_cnt==3 的沿同时做三件事：结果（work_next，含 lane 3）
     //           压入 ROB、队列弹出、回到 IDLE。
     // lane 的数据动作按 op 区分：VLE 读 dmem 进 work；VSE 把 vregs 源 lane
-    // 写进 dmem；VMAC 做一次 32bit 乘累加；VXOR 做一次 32bit 异或（04 票）。
+    // 写进 dmem；VMAC 做一次 32bit 乘累加；VXOR 做一次 32bit 异或。
     // VSE 的 dmem 写与标量 SW 的 MEM 写同款（时序写），并进同一个 always_ff
     // 写口（互斥由下方 barrier 保证，见时序块注释）。VMAC/VXOR 不访存，
     // 不进 pending 计数、不受后端 barrier 门约束。
@@ -702,6 +686,62 @@ module core_top (
     vec_q_t      id_q_push;
     rob_t        be_rob_push;
 
+    // ---- 参数化向量后端：g_vec / g_novec ---------------------------------
+    // VECTOR_EN 是 elaboration 参数，不是运行时开关。m2s 下向量逻辑整块不
+    // 参与生成，只留下六根耦合线的恒零驱动；标量流水与 dmem 写口无需复制。
+    // 六根线分别表示：向量发射 bubble、向量 ID 停顿、标量访存 barrier、
+    // 以及 VSE 的写使能/字地址/数据。dmem 仍只由主 always_ff 一个块驱动。
+    //
+    // ponytail: 所有信号声明留模块级、只把驱动逻辑搬进 generate，保证既有
+    // 层次化观测路径与 VCD 信号名不变。天花板是单文件内逻辑搬移、声明与
+    // 驱动分离；升级路径是独立向量模块 + 端口接口，等接口值得稳定时再做。
+    generate
+        if (VECTOR_EN) begin : g_vec
+    assign vec_sb_hit = id_is_vle ? scoreboard[id_vd] :
+                        id_is_vse ? scoreboard[id_vs2] :
+                        (id_is_vmac || id_is_vxor) ?
+                            (scoreboard[id_vs1] || scoreboard[id_vs2] ||
+                             scoreboard[id_vd]) : 1'b0;
+
+    // 发射预算 = 队列 + ROB 的总在飞条数 ≤ 4。为什么不只看队列满：一条
+    // 指令从队列弹出时结果正压进 ROB，若只看 q_count，会在「4 条在飞、
+    // 3 条已完成未退休」时再放行第 5 条，ROB 溢出。合并预算让 ROB 永不
+    // 溢出（q+rob ≤ 4 是不变式），后端因此不需要 ROB-full 等待态。
+    // ponytail: 合并预算使有效窗口是 4 而不是队列 4 + ROB 4；升级路径是
+    // 两个结构各自查满（队列满停前端、ROB 满停后端），需要给后端加
+    // ROB-full 等待态，M2 不做。
+    assign vec_inflight = {1'b0, q_count} + {1'b0, rob_count};
+    assign vec_budget_full = (vec_inflight >= 4'd4);
+
+    // 基址冒险：rs1 的生产者还在 ID/EX 或 EX/MEM，地址会算错。对这两段
+    // 全停顿；生产者进 MEM/WB 后由 ID 旁路接住（距离 3 不停）。wb_hit 已
+    // 含 rd!=0，rs1=x0 天然不命中。id_uses_rs1 门把 VMAC/VXOR 排除在外：
+    // 它们的 [19:15] 是向量号 vs1，不是标量基址，否则会撞上同号标量生产者
+    // 白停几拍。
+    // ponytail: 基址冒险用全停顿而不是 ID 级三选一 forwarding mux，因为
+    // 向量地址只在 ID 用一次、不进 EX，建 mux 不值得。升级路径：若停顿
+    // 在周期证据里变贵，再把 EX 入口的两条 forwarding 复制到 ID。
+    assign vec_addr_hazard = id_is_vec && id_uses_rs1 &&
+        (wb_hit(id_ex.valid, id_ex.wb_en, id_ex.rd, if_id.instr[19:15]) ||
+         wb_hit(ex_mem.valid, ex_mem.wb_en, ex_mem.rd, if_id.instr[19:15]));
+
+    assign id_vec_stall = id_is_vec &&
+                          (vec_sb_hit || vec_budget_full || vec_addr_hazard);
+
+    // ---- 双向 memory barrier · 规则 1：标量访存等向量访存退休 ------------
+    // dmem 只有一个写口，标量 MEM 级的 SW 与后端 VSE 不得同沿写；读也必须
+    // 看到程序序上更早的写。标量方向用 pending_vec_mem 计数：VLE/VSE 发射
+    // 沿 +1、退休沿 -1（同沿既发既退净变化由 pending_vec_mem_next 统一算）。
+    // 标量 LW/SW 在 ID 看到它非零就停——与 load-use 同一套冻结机制，排在
+    // 后面的标量指令一起等。计数器只挡标量访存，不挡向量指令：向量之间
+    // 靠队列按序，本来就按程序序。
+    //
+    // valid 门不可省：flush 只清 IF/ID 的 valid 而保留 instr，若一条错误
+    // 路径的 LW 字残留、恰好撞上 pending≠0，就会在气泡上错误地冻结 pc。
+    //
+    // ponytail: 全量 barrier 粗但正确——任何标量访存都等全部向量访存，
+    // 不按地址区分。升级路径是地址重叠检测（只挡真冲突），M2 不做。
+
     // 完成沿 = 队头指令的 lane 3 结束。弹出跟完成走而不是跟启动走：
     // 启动拍之后条目还得留着给 lane 1..3 读地址。
     assign be_complete = (bstate == B_RUN) && (lane_cnt == 2'd3);
@@ -711,7 +751,7 @@ module core_top (
     // valid=1 的旧条目，靠计数把幽灵条目挡在退休逻辑之外。
     assign rob_retire = (rob_count != 3'd0) && rob[0].valid && rob[0].done;
 
-    // ---- 双向 memory barrier · 规则 2：向量访存等标量访存排空（03 票）----
+    // ---- 双向 memory barrier · 规则 2：向量访存等标量访存排空 ------------
     // 后端启动 VLE/VSE 前，等标量流水线 id_ex 与 ex_mem 段内无在飞访存。
     // 门只查这两段、**绝不查 if_id**：更年轻的标量访存已经被规则 1 的
     // pending 计数器钉死在 ID（pending 在向量发射沿就 +1，比后端启动早），
@@ -723,12 +763,11 @@ module core_top (
     //
     // ponytail: 同样是全量 barrier（不按地址区分）。升级路径是地址重叠
     // 检测，M2 不做。
-    logic mem_gate_open, be_head_is_mem, be_gate_open;
     assign mem_gate_open =
         !(id_ex.valid && (id_ex.mem_read || id_ex.mem_write)) &&
         !(ex_mem.valid && (ex_mem.mem_read || ex_mem.mem_write));
     assign be_head_is_mem = (q[0].op == OP_VLE) || (q[0].op == OP_VSE);
-    // 纯计算向量指令（04 票的 VMAC/VXOR）不受 barrier 约束。
+    // 纯计算向量指令（VMAC/VXOR）不受 barrier 约束。
     assign be_gate_open = !be_head_is_mem || mem_gate_open;
 
     // 启动拍 = IDLE 且队列非空且门开。be_active 覆盖「lane 0 的组合执行拍」
@@ -879,6 +918,81 @@ module core_top (
             ((rob_retire && rob[0].is_mem) ? 3'd1 : 3'd0);
     end
 
+            assign vec_issue = id_is_vec && !id_stall && !ex_taken;
+            assign id_vec_is_mem = id_is_vle || id_is_vse;
+            assign id_mem_barrier = if_id.valid && (id_mem_read || id_mem_write) &&
+                                    (pending_vec_mem != 3'd0);
+
+            assign vec_dmem_we = be_active && be_head_store;
+            assign vec_dmem_waddr = be_word;
+            assign vec_dmem_wdata = be_vs2_val[32 * be_lane +: 32];
+
+            // 与主 always_ff 同沿、同复位：向量状态在 m2 的复位沿必须与
+            // 重组前一致。队列/ROB 数组本身不复位，靠计数挡幽灵条目。
+            always_ff @(posedge clk) begin
+                if (rst) begin
+                    for (int i = 0; i < 8; i++) begin
+                        vregs[i] <= 128'd0;
+                    end
+                    // M2 向量后端状态：计数与 FSM 必须显式清零（Verilator 2-state
+                    // 不依赖初值）。队列/ROB 数组本身不复位——计数为 0 时不会有
+                    // 任何逻辑读到它们的旧内容（退休逻辑用 rob_count 挡幽灵条目）。
+                    q_count          <= 3'd0;
+                    rob_count        <= 3'd0;
+                    scoreboard       <= 8'd0;
+                    pending_vec_mem  <= 3'd0;
+                    bstate           <= B_IDLE;
+                    lane_cnt         <= 2'd0;
+                    work             <= 128'd0;
+                end else begin
+            // ---- M2 向量后端：队列 / 记分板 / ROB / FSM 的沿更新 ----------
+            // 退休：ROB 队头 done → 写 vregs、清记分板位（清位经
+            // scoreboard_next 完成）。每拍最多退休一条，这是向量寄存器堆
+            // 唯一的架构写入口。VSE 是存储：只弹 ROB，不写 vregs。
+            if (rob_retire && !rob[0].is_store) begin
+                vregs[rob[0].vd] <= rob[0].result;
+            end
+
+            // 队列与 ROB 整体换到 next 状态（弹出/压入/退休可在同一沿组合）。
+            for (int i = 0; i < 4; i++) begin
+                q[i]   <= q_next[i];
+                rob[i] <= rob_next[i];
+            end
+            q_count         <= q_count_next;
+            rob_count       <= rob_count_next;
+            scoreboard      <= scoreboard_next;
+            pending_vec_mem <= pending_vec_mem_next;
+
+            // 后端 FSM：IDLE 启动 lane 0（结果在 work_next 里，沿上锁存）；
+            // RUN 推进 lane；lane 3 完成的沿回 IDLE。压 ROB 与弹队列在上述
+            // next 阵列里已于同一沿完成，这里只负责状态与 work 累积。
+            if (bstate == B_IDLE) begin
+                if (be_start) begin
+                    work     <= work_next;
+                    lane_cnt <= 2'd1;
+                    bstate   <= B_RUN;
+                end
+            end else begin
+                work <= work_next;
+                if (lane_cnt == 2'd3) begin
+                    bstate   <= B_IDLE;
+                    lane_cnt <= 2'd0;
+                end else begin
+                    lane_cnt <= lane_cnt + 2'd1;
+                end
+            end
+                end
+            end
+        end else begin : g_novec
+            assign vec_issue      = 1'b0;
+            assign id_vec_stall   = 1'b0;
+            assign id_mem_barrier = 1'b0;
+            assign vec_dmem_we    = 1'b0;
+            assign vec_dmem_waddr = 8'd0;
+            assign vec_dmem_wdata = 32'd0;
+        end
+    endgenerate
+
     // ---- 时序：流水线推进 ------------------------------------------------
     // 更新顺序按「从后往前」写：WB 用旧 MEM/WB 写回，再把后级寄存器的
     // 新值从旧前级搬过来。块内全部非阻塞赋值，读到的都是本拍开始时的值。
@@ -894,24 +1008,11 @@ module core_top (
             for (int i = 0; i < 32; i++) begin
                 regs[i] <= 32'd0;
             end
-            for (int i = 0; i < 8; i++) begin
-                vregs[i] <= 128'd0;
-            end
             if_id.valid  <= 1'b0;
             id_ex.valid  <= 1'b0;
             ex_mem.valid <= 1'b0;
             mem_wb.valid <= 1'b0;
 
-            // M2 向量后端状态：计数与 FSM 必须显式清零（Verilator 2-state
-            // 不依赖初值）。队列/ROB 数组本身不复位——计数为 0 时不会有
-            // 任何逻辑读到它们的旧内容（退休逻辑用 rob_count 挡幽灵条目）。
-            q_count          <= 3'd0;
-            rob_count        <= 3'd0;
-            scoreboard       <= 8'd0;
-            pending_vec_mem  <= 3'd0;
-            bstate           <= B_IDLE;
-            lane_cnt         <= 2'd0;
-            work             <= 128'd0;
         end else begin
             // WB：写寄存器堆。rd==0 的写入被丢弃（x0 硬连线零），这是流水线
             // 化之后仍然成立的写守卫。
@@ -930,20 +1031,16 @@ module core_top (
                 dmem[ex_mem.alu_result[9:2]] <= ex_mem.store_data;
             end
 
-            // 后端 VSE 逐 lane 写 dmem。与上面的标量 SW 写共用同一数组、
-            // 同一时序块：两个 if 同沿写同一数组在 SV 里合法，且互斥由
-            // 双向 barrier 保证——向量 VSE 在飞时 pending≠0，标量 SW 被
-            // 钉在 ID；标量访存在 EX/MEM 时后端不启动。互斥是契约，不加
-            // 硬件互锁逻辑。lane 0 写在启动沿（be_active 含 IDLE 启动拍），
-            // 漏了会差一拍。
+            // 后端 VSE 经耦合线写 dmem，仍与标量 SW 共用同一个时序块与
+            // 单一写口。互斥由双向 barrier 保证：向量 VSE 在飞时 pending≠0，
+            // 标量 SW 被钉在 ID；标量访存在 EX/MEM 时后端不启动。lane 0 写在
+            // 启动沿（be_active 含 IDLE 启动拍），漏了会差一拍。
             //
-            // ponytail: 不建独立向量写口 + 仲裁 mux，直接并进标量写口，
-            // 是改动最小、波形最直观的近路。天花板：互斥靠 barrier 而非
-            // 硬件检查，同沿双写会静默丢一个（测试会抓到）；单写口也限制
-            // 了后端吞吐。升级路径：统一写口 mux 或双口 dmem——地址重叠
-            // 检测真要上时一并做，M2 不做。
-            if (be_active && be_head_store) begin
-                dmem[be_word] <= be_vs2_val[32 * be_lane +: 32];
+            // ponytail: 不建独立向量写口 + 仲裁 mux。天花板是互斥靠 barrier
+            // 而非硬件检查，单写口限制后端吞吐；升级路径是统一写口 mux 或
+            // 双口 dmem，地址重叠检测真要上时一并做。
+            if (vec_dmem_we) begin
+                dmem[vec_dmem_waddr] <= vec_dmem_wdata;
             end
 
             // EX → EX/MEM。store data 用 EX 入口 forwarding 后的 ex_rs2_v：SW 的
@@ -1007,42 +1104,6 @@ module core_top (
                 pc          <= pc + 32'd4;
             end
 
-            // ---- M2 向量后端：队列 / 记分板 / ROB / FSM 的沿更新 ----------
-            // 退休：ROB 队头 done → 写 vregs、清记分板位（清位经
-            // scoreboard_next 完成）。每拍最多退休一条，这是向量寄存器堆
-            // 唯一的架构写入口。VSE 是存储：只弹 ROB，不写 vregs。
-            if (rob_retire && !rob[0].is_store) begin
-                vregs[rob[0].vd] <= rob[0].result;
-            end
-
-            // 队列与 ROB 整体换到 next 状态（弹出/压入/退休可在同一沿组合）。
-            for (int i = 0; i < 4; i++) begin
-                q[i]   <= q_next[i];
-                rob[i] <= rob_next[i];
-            end
-            q_count         <= q_count_next;
-            rob_count       <= rob_count_next;
-            scoreboard      <= scoreboard_next;
-            pending_vec_mem <= pending_vec_mem_next;
-
-            // 后端 FSM：IDLE 启动 lane 0（结果在 work_next 里，沿上锁存）；
-            // RUN 推进 lane；lane 3 完成的沿回 IDLE。压 ROB 与弹队列在上述
-            // next 阵列里已于同一沿完成，这里只负责状态与 work 累积。
-            if (bstate == B_IDLE) begin
-                if (be_start) begin
-                    work     <= work_next;
-                    lane_cnt <= 2'd1;
-                    bstate   <= B_RUN;
-                end
-            end else begin
-                work <= work_next;
-                if (lane_cnt == 2'd3) begin
-                    bstate   <= B_IDLE;
-                    lane_cnt <= 2'd0;
-                end else begin
-                    lane_cnt <= lane_cnt + 2'd1;
-                end
-            end
         end
     end
 

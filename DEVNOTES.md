@@ -755,3 +755,60 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
 
 - 票面手算错误在写作期被抓：v3 期望误写为逐 chunk 和 {140,268,268,140}，VMAC 语义是逐 lane 跨轮累加，正确为 {200,208,208,200}（总和同 816）；spec 与 03 票同步修正。教训沿用 M2 mac_loop：逐 lane 部分积 ≠ 逐 chunk 和 ≠ 归约和，三种「部分积」必须在票面写明是哪一种。
 - 01 票探针初版（VLE rs1=x0）无法卡死译码门缺失（x0 不命中 wb_hit、g_novec 下后端已剥离）；改为 VLE rs1 撞在飞 LW 目的寄存器（幻影 load-use 停 1 拍 → 周期红）+ VSE 哨兵（后端泄漏 → 值红），两条失败模式各卡一种缺陷。
+
+## 2026-12-07 · 档位二 01–03 完成（参数化两档 / 共享 MUL / dot16 实测）
+
+### 里程碑
+
+档位二前三票完成：`core_m2.sv` 原地参数化出 m2s/m2，补共享单周期 `MUL`，并以 16 元素孪生点积 kernel 取得公平周期对比。公开提交 `dfa85e6`（01）、`fbe8f27`（02）、`8a6a336`（03），均在 main，未推送。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- 01 票六档回归：m0 15 / m1a 22 / m1b 26 / m2 44 / m2s 28 / m3 56 = 191，全绿，0 skip；仿真时间 1752.02 / 3660.02 / 3320.03 / 7420.04 / 3760.03 / 18380.06 ns。
+- 02 票六档回归：m2s 34 / m2 45，其余 15 / 22 / 26 / 56，合计 198，全绿，0 skip；仿真时间 4450.03 / 7510.05 / 1752.02 / 3660.02 / 3320.03 / 18380.06 ns。
+- 03 票六档 clean 回归：m0 **15/15**、m1a **22/22**、m1b **26/26**、m2 **46/46**、m2s **35/35**、m3 **56/56**，合计 **200**，0 fail / 0 skip，无 Verilator warning；仿真时间 1752.02 / 3660.02 / 3320.03 / 8550.05 / 6390.03 / 18380.06 ns。
+- 点积实测：m2s **N=182**，134 条动态指令，IPC≈0.736；m2 **N=92**，43 条动态指令，IPC≈0.467；周期数比 **182/92≈1.98×**。两档 dmem[32]=816=Python golden=手算，哨兵不变，v3={200,208,208,200}。
+- 标量对账：`133+3+16+15×2=182`，acc 写回 e13/e24/…/e178，SW 写 dmem[32] 在 e182；向量对账：`45+(39−3)+5+3×2=92`，VMAC 退休 e25/e42/e59/e76，VSE lane 写 e78..e81、退休 e82，归约 ADD e90/e91/e92，SW 写 dmem[32] 在 e92。
+- 变异体：01 票去掉 `VECTOR_EN &&` 译码门 → vec_nop N=11、1 FAIL；g_novec `id_mem_barrier` tie 1 → 28/28 FAIL。02 票 MUL 分支改加法 → 6 FAIL；funct7 与 ADD 合并 → CASEOVERLAP 编译红。03 票标量指针步长 +4→+8 与向量 VXOR 入循环 → 各 1 FAIL。全部恢复并核对 md5。
+- 编码与冻结：03 票 36 条指令逐字段重算 0 mismatch；既有测试函数 AST 不变。核心交付 md5：core_m2.sv `688979db519f8087277508909b445ac7`、test_m2.py `6baaa84c8cbc09c29014bd1264f68766`、test_m2s.py `bae31d163260a85e7c92e506560c9b2e`、dot16_scalar `4c38fba4c2bce472932ec4ca3383cabc`、dot16_vector `f0bd0aa9d5af7236ffca4684b0ec1ed5`。
+
+### 实现方法
+
+- **参数化**：保留全部模块级声明，向量 next-state / 后端 assign / 向量时序搬入 `g_vec`，`g_novec` tie 0 六根耦合线；主 `always_ff` 仍是 dmem 唯一写口；custom-0 译码加 `VECTOR_EN &&` 门。m2s 通过 `from test_m1b import *` 复用 26 项逐拍等价测试。
+- **MUL**：ALU opcode 与 ID/EX 字段扩到 4bit，新增 `ALU_MUL=8`、`ex_mul_prod` 32bit 乘积与一条 R-type 译码；forwarding / hazard / flush 不改。m2s 六项定向覆盖正负、回绕、RAW、load-use 与 store data，m2 一项 smoke 证明共享 ISA。
+- **孪生 kernel**：同数据、同输出地址；m2s LW/LW/MUL/ADD 循环，m2 VLE/VLE/VMAC 四轮加标量归约。测试先跑通架构值，再用 VCD / 私有架构状态探针找精确写沿，最后补 `N−1` / `N` 夹逼与 10 拍稳定性检查。
+- **诚实口径**：加速来自动态指令数 134→43 与解耦重叠，不是 lane 并行；逐 lane VMAC 与标量 MUL 吞吐均为 1 MAC/拍。只报本 kernel 的 Verilator 周期数比。
+
+### 踩坑与修复
+
+- 票面 `ALU_MUL=3'd8` 超宽，且把 `ex_op_b` 放进 always_comb 会形成 UNOPTFLAT 自依赖；分别改为 4bit opcode 与 continuous assign。
+- 标量 fixture 的 `0000A303` 把 a 读了两遍，`00010103` / `00010303` 的 funct3 也不是 LW；改为正确的 `00012303` 后得到 816。向量 v2 的 lane 顺序修正为 {4,3,2,1}。
+- Verilator 默认不 dump dmem/imem，精确输出沿用私有 cocotb 架构状态探针确认；私有脚本未进入公开仓库。
+- cocotb make 包装器在 FAIL 时仍可能返回 0，所有红绿判定都解析 `TESTS=/PASS=/FAIL=/SKIP=`，不凭 make 退出码。
+- Windows 编辑 / 复制会把 RTL/tb/hex 的 755 mode 改成 644；提交前统一 chmod 755，Markdown 保持 644。
+
+## 2026-12-07 · 档位二 04 完成（周期文档 + ADR + 规划回写 + 六档闭环）
+
+### 里程碑
+
+档位二闭环完成：新增公开周期对比文档与 ADR-0003，补回公开仓库缺失的 ADR-0001，GLOSSARY / 中英 README / LoomNPU.md 回写实测数据；六档 clean 回归、编码核对、冻结测试 AST 与公开仓库审计通过。公开提交 `414efc9`（main，未推送）。本票零 RTL 功能改动、零新测试；审查后修复 generate 声明作用域、注释清洁度、`mul_store` 周期口径与 VCD 归因表述。
+
+### 重要数据（WSL 实跑，Verilator 5.028 / cocotb 1.9.2 / Python 3.10.12）
+
+- 最终稳定版六档 clean 回归：m0 **15/15**（1752.02 ns）、m1a **22/22**（3660.02 ns）、m1b **26/26**（3320.03 ns）、m2 **46/46**（8550.05 ns）、m2s **35/35**（6410.03 ns）、m3 **56/56**（18380.06 ns），合计 **200**，0 fail / 0 skip，无 Verilator warning。
+- 点积数据沿用 03 票实测：m2s **N=182**、m2 **N=92**、周期数比 **182/92≈1.98×**；IPC 0.736 / 0.467，动态指令 134 / 43，两档输出均为 dmem[32]=816。
+- 静态核验：03 票两个 fixture 共 **36** 条指令逐字段重算 0 mismatch；03 票基线之后，test_m2.py 仅 test_dot16_vector 的说明文字改变，test_m2s.py 仅 test_dot16_scalar 说明与 test_mul_store 周期修正改变，其余函数 AST 不变。
+- 公开审计覆盖 88 个已跟踪或待跟踪文件：mode、链接与围栏通过；公开文档（README/docs/hex README）及本次修改的 RTL 未检出私有路径、票号或 AI 脚手架引用；RTL/tb/hex 为 755，Markdown 为 644。ADR-0001 与私有原文 md5 均为 `19dd983e26bacd718c1992b2fd445b90`，ADR-0002 相对基线无 diff。
+
+### 实现方法
+
+- `docs/s2-cycle-comparison.md` 记录两档定义、孪生程序逐行表、架构完成口径、182/92 对账、加速来源、等价性证据、环境与六条显式复现命令；复现段先删除六个 `sim_build` 目录，保证 clean build 口径。
+- ADR-0003 记录原地 `VECTOR_EN` 参数化、共享单周期 `MUL` 与孪生 kernel 决策，并列否决复制 RTL、软件乘法基线、m1b/m2 直比与增加 `MULH` 的理由；ADR-0001/0002 原文不改。
+- 中英 README 更新为六档 200 项、m2s 命令、MUL / 参数化契约与 182/92 周期数比；LoomNPU.md 填实 [A]/[B]/[X]/[N]，保留 [C]/[D] 与档位三/四规划。
+
+### 踩坑与修复
+
+- code-review Standards 轴发现 `pending_vec_mem`、`id_vec_is_mem` 与三个 barrier 组合门被搬进 `g_vec`，违反「既有声明留模块级」契约，也会改变 VCD 路径；已恢复到模块级，m2/m2s clean 复测 46/46、35/35。
+- 同一审查指出修改后的 RTL 注释残留 M1/M2 票号；已改为纯技术说明，公开文档与代码不再引用私有 tracker。
+- 一次最终回归期间临时改了模块名 / 状态名做作用域探针，导致 m2/m2s 报 `core_top not found`；源文件恢复后锁定工作树重跑六档，稳定版全绿。该失败未作为验收结果，最终数据以上述稳定版为准。
+- code-review Spec 轴发现 `mul_store` 原 N=7 只检查 dmem 与 x3，x4 实际在 e9 才写回，不符合统一「regs+dmem 首次齐全」口径；改为 N=9，并逐拍断言 e7 dmem=20/x4=0、e8 x4=0、e9 x4=20。另修正文档把 dmem 写沿归因于 VCD 的不实表述：默认 VCD 不含 dmem 数组，改记 cocotb 架构状态探针实测、VCD 核对控制信号。

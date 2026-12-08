@@ -654,9 +654,13 @@ async def _check_mnist_mlp(dut, prefix):
         # 同一用例内第二次载入不再起时钟：Clock 协程已经在这个用例里跑着了。
         await boot_bare(dut, prefix, dmem_words=words, start_clock=(at == 0))
 
-        done = lambda: read_dmem(dut, sym["mlp_app_done"]) == 1
+        # 票 07 的窗口终点：结果与「应用完成标志」在同一拍首次齐全。app_done 是
+        # 目标代码的最后一笔写，但这里不假设它——三个字都查，终点才算数。
+        done = lambda: (read_dmem(dut, sym["mlp_app_done"]) == 1
+                        and read_dmem(dut, sym["mlp_class"]) == best
+                        and read_dmem(dut, sym["mlp_post"]) == 0xA05E0002)
         n, before = await run_until(dut, done, MNIST_CAP)
-        assert before is False, f"{prefix}: 样本 {sample['index']} 第 {n - 1} 拍已置位完成标志"
+        assert before is False, f"{prefix}: 样本 {sample['index']} 第 {n - 1} 拍已齐全"
         got = read_dmem(dut, sym["mlp_class"])
         cocotb.log.info(
             f"{prefix}: 样本 {sample['index']} 真值 {sample['label']} 预测 {got} "

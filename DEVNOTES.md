@@ -1160,3 +1160,22 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - 差点误修「假乱码」：`json` 里的中文 note 在 Windows 控制台显示成 `ԭʼ�ļ�`，我一度按乱码去改源码；核对码点（`U+539F U+59CB` = 原始）后确认真身是好的，改动是空操作、产物 md5 未变。教训：控制台码页造出的乱码 ≠ 文件损坏，判据是码点或 `*_md5`。
 - **文件哈希**（md5）：`tb/bare/mnist_export.py` `5c75219973d02783988e1e948410e523`、`tb/bare/elf2img.py` `27acb3064d40aba7ade7d584078cf7d8`、`tb/test_s3.py` `7a874b94bbded92730c6c40fbcc342b7`、`tb/test_s3s.py` `a132f973590984546f3aa0318e5ea961`、`tb/common.py` `54e42591f96773e2d0bff75fa5071047`、`tb/bare/test_loader.py` `dbc7b51c9c7d0e91c2304f6c0d2033e9`、`tb/bare/Makefile` `78a1d56ae52fc70088aee6c9d5461133`、`tb/hex/mnist_model.json` `97ff62c5413c50cbf5e2a7d8689e6af2`、`tb/hex/mnist.dmem.hex` `958017684a5e45ef36cf620a83b9becc`、`tb/hex/mnist_samples.json` `6f83cd8caa2b3616b651ffbaa680c908`、`tb/hex/bare_mlp_s3s.dmem.hex` = `tb/hex/bare_mlp_s3.dmem.hex` `2b2e8fed2ef45772be251a206e58b42c`。
 - **文档**：README / README.zh-CN 增「Real MNIST model on both tiers / 真实 MNIST 模型双档推理」小节（准确率、样本登记、N 表、镜像边界 bug），回归计数 217 → 219、装载器 259 → 283；新增 **ADR-0007**（模型以数据形态部署、导出离线入库、图像载入在宿主、镜像边界定义）；`GLOSSARY.md` 增「留出样本」「镜像边界」与档位三里程碑。
+
+## 2026-12-08 · 档位三 07：模型级周期实测、八档回归与复现
+
+- **里程碑**：`.scratch/s3-bare-metal-stack/issues/07-model-cycles-regression-docs.md` implemented。基准样本写死为 t10k 第 0 张（真值 7，预测 7），模型级周期与文档口径落地。
+- **重要数据（全部实跑）**：
+  - 模型级周期：基准样本 **s3 N = 58 257**、**s3s N = 127 991**；第二张留出样本 58 255 / 127 989。比值 `127991 / 58257` = **2.197×**。
+  - 逻辑有效 MAC 数 `784×16 + 16×10 = 12 704`；模型级 MAC 利用率 `12704 / 58257` = **21.81%**。
+  - 八档 `rm -rf sim_build/<core>` 后 clean build：m0 15、m1a 22、m1b 26、m2 46、m2s 35、m3 56、s3 10、s3s 9，合计 **219**，FAIL=0、SKIP=0；每档构建 `%Warning` 计数 **0**（默认 lint 级别）。
+  - `verilator --lint-only -Wall` 基线警告（与前票一致、无新增）：m0 2、m1a 2、m1b 2、m2 3、m2s 51、m3 5、s3 5、s3s 58。装载器 **283** 项全 PASS。
+  - 环境：Verilator 5.028（2024-08-21）、cocotb 1.9.2、Python 3.10.12、numpy 2.2.6、riscv64-linux-gnu-gcc 11.4.0。
+- **实现方法**：
+  - 窗口起点：`do_reset` 释放 `rst` 后不再消耗边沿（只等 1 ns），因此 `run_until` 数的第一个边沿就是复位后的第一个上升沿；终点条件是「`mlp_app_done == 1` **且** 类别等于 golden **且** `mlp_post` 哨兵仍在」，不假设 done 是最后一笔。`run_until` 返回 `(N, N−1 拍取样)`，测试断言 N−1 拍判据为假、N 拍为真、再空跑 20 拍不变。加强终点后 N 不变，反证 `app_done` 确实是最后一笔。
+  - 新增 `docs/s3-model-cycles.md`：口径、样本/产物 md5、量化与字布局表、内存占用、构建装载命令、实测表与公式、为什么不是 100%（4 元素块 3 条微操作、`matvec_4x4` 发射沿每 6 拍一条、3 176 块 × 3 = 9 528 条计算微操作）、与 16 元素点积（182/92 ≈ 1.98×）的区别、红→绿证据（06 的 `dmem[918]=0xffffffff`、05 的四条变异）、环境与边界。
+  - 中英 README 增「Model-level cycles / 模型级周期实测」小节并更新：测试徽章 207 → 219（中文版此前漏更）、里程碑表 s3 2/2 → 10/10、s3s 3/3 → 9/9、路线图「裸机软件栈」移入已完成、文档索引加新页面。GLOSSARY 增「模型级 MAC 利用率」，档位三里程碑补实测数字，M3 条目的回归计数 44 → 46 修正。`LoomNPU.md` 简历文案回写 `[C]` = 58 257 拍、`[D]` = 21.81%、`[N]` = 八档 219。
+- **踩坑与修复**：
+  - **`-Wall` 警告数与构建警告数不是一回事**：clean build 的 `%Warning` 计数是 0，而 `--lint-only -Wall` 有 2…58 条基线警告（缩写与未用信号）。文档只报前者为「构建无警告」，后者作为「基线未变」的对照，避免把两套口径混报。
+  - **文档漂移**：中文 README 徽章停在 207、里程碑表停在 s3 4/4 / s3s 3/3（01 票时的数字）、边界声明仍写「向量 / job 地址字段仍是 8 位页内偏移」——02 票早已随 `DMEM_IDX_W` 加宽。全部按现况修正。
+  - **发布内容审计**：可发布集合（rtl/tb/docs/README/GLOSSARY）原有一处个人路径 `docs/m0-cycle-baseline.md` 里的 `/mnt/d/Desktop/LoomNPU/tb`，改成 `<仓库根目录>/tb`。`DEVNOTES.md`、`LoomNPU.md`、`AGENTS.md`、`.scratch/` 属私有工作区文件，不随发布集走，其中的人名路径与 tracker 引用是刻意的审计依据。
+  - `code-review` 子代理仍因 harness 报错起不来（`Error: Cannot find module '../cache/memory-cache-store'`），改为自审：核对票面验收逐条（样本/终点口径、比值公式、MAC 与利用率拒绝口径、8 档核对、红绿证据、审计、文档/术语/规划回写）。

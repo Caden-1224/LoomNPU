@@ -38,16 +38,16 @@
 
 ## 复现方式
 
-Windows 侧：
+Windows 侧（把 `<仓库根目录>` 换成本机路径）：
 
 ```
-wsl.exe -d Ubuntu-22.04 --cd /mnt/d/Desktop/LoomNPU/tb -- make TESTCASE=test_cpi_baseline
+wsl.exe -d Ubuntu-22.04 --cd <仓库根目录>/tb -- make TESTCASE=test_cpi_baseline
 ```
 
 WSL 内：
 
 ```
-cd /mnt/d/Desktop/LoomNPU/tb && make TESTCASE=test_cpi_baseline
+cd <仓库根目录>/tb && make TESTCASE=test_cpi_baseline
 ```
 
 全量回归：同一目录直接 `make`。

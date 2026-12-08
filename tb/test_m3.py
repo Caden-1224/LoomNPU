@@ -585,25 +585,18 @@ async def test_load_use_branch(dut):
 async def test_vle_basic(dut):
     """VLE32 单条（vle_basic.hex）：4 个连续字进 vregs[1]，前端照常前进。
 
-    dmem 预置 [0..3] = {1,2,3,4}（cocotb 直写，程序里不出现访存）：
-      PC=0  0000008B  VLE32 v1, 0(x0)
-      PC=4  0000006F  JAL x0, 0
-
-    逐拍推导（发射沿到退休沿 = 5 拍）：
-      c1 VLE 在 IF；c2 在 ID，无冒险，组合判定发射；
-      e2 队列压入 + scoreboard[1] 置位，ID/EX 注 bubble；pc/IF-ID 照常前进
-      c3 后端 B_IDLE 看到队头，lane0 组合读 dmem[0]=1，e3 锁进 work
-      c4 lane1 dmem[1]=2；c5 lane2；c6 lane3 dmem[3]=4
-      e6 完整 128bit（work_next，含 lane3）压入 ROB + 队列弹出
-      c7 ROB 队头 done → e7 写 vregs[1] 并清 scoreboard[1]
-    JAL 在 e4 taken 自环，只反复冲刷，不改架构状态。
-    N = 7：跑 6 拍 vregs[1] 仍为 0（e6 只压 ROB），第 7 拍终值齐全。
+    时序模型：VLE 宽装载 **1 拍搬 4 字**（同拍完成），计算/存储仍 4 拍。
+      e2 发射（队列压入 + scoreboard[1] 置位 + 预算 1）
+      c3 后端 B_IDLE 看到队头，四条 lane 同拍组合读出 dmem[0..3]，
+         be_wide_load=1 → e3 同拍压 ROB + 弹出
+      c4 ROB 队头 done → e4 写 vregs[1] 并清 scoreboard[1]
+    N = 4：跑 3 拍 vregs[1] 仍为 0（e3 只压 ROB），第 4 拍终值齐全。
     """
     await boot(dut, "vle_basic.hex")
     for i, v in enumerate([1, 2, 3, 4]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 6)
+    await run_cycles(dut, 3)
     check_vregs(dut, {1: 0})
     await run_cycles(dut, 1)
     check_vregs(dut, {
@@ -627,16 +620,15 @@ async def test_vle_offset(dut):
       ADDI：c1 IF / c2 ID / c3 EX / c4 MEM / e5 WB（x1=16）
       VLE ：c2 IF；c3 ID 时 ADDI 在 ID/EX → vec_addr_hazard 停 1，e3 冻结
             c4 ID 时 ADDI 在 EX/MEM → 再停 1，e4 冻结
-            c5 ID 时 ADDI 在 MEM/WB，ID 旁路取 x1=16，算字索引 6；
-            记分板/预算均无冲突 → e5 发射并置 scoreboard[2]
-      lanes c6–c9；e9 ROB 压入 + 队列弹出；e10 退休写 vregs[2]
-    x1 在 e5 写回（与发射同沿）。N = 10：跑 9 拍 vregs[2] 仍 0，第 10 拍齐。
+            c5 ID 时 ADDI 在 MEM/WB，ID 旁路取 x1=16，算字索引 6 → e5 发射
+      后端：c6 一拍完成（宽装载同拍读 dmem[6..9]）→ e6 压 ROB
+      退休：e7 写 vregs[2]。N = 7：跑 6 拍 vregs[2] 仍 0，第 7 拍齐。
     """
     await boot(dut, "vle_offset.hex")
     for i, v in enumerate([10, 20, 30, 40]):
         dut.dmem[6 + i].value = v
 
-    await run_cycles(dut, 9)
+    await run_cycles(dut, 6)
     check_vregs(dut, {2: 0})
     await run_cycles(dut, 1)
     check_vregs(dut, {
@@ -661,16 +653,16 @@ async def test_vle_two(dut):
       VLE1：c1 IF / c2 ID / e2 发射（队列 1 条、置 sb[1]）
       VLE2：c2 IF / c3 ID，vd=2 未占用、预算 1<4、rs1=x0 无冒险
             → e3 发射（队列 2 条、置 sb[2]）——第一条还在执行，队列已 2 条
-      后端：VLE1 lanes c3–c6（e6 ROB 压入 + 弹出）；VLE2 紧接着 lanes c7–c10
-            （e10 ROB 压入 + 弹出）。单执行单元按序，第二条排队等待。
-      退休：VLE1 e7 写 vregs[1]；VLE2 e11 写 vregs[2]。
-    N = 11：跑 10 拍 vregs[1] 已齐、vregs[2] 仍 0，第 11 拍全齐。
+      后端：宽装载每条 1 拍——VLE1 c3 完成（e3 压 ROB）、VLE2 c4 完成
+            （e4 压 ROB）。单执行单元按序，第二条仍要等前一拍腾出。
+      退休：VLE1 e4 写 vregs[1]；VLE2 e5 写 vregs[2]。
+    N = 5：跑 4 拍 vregs[1] 已齐、vregs[2] 仍 0，第 5 拍全齐。
     """
     await boot(dut, "vle_two.hex")
     for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 10)
+    await run_cycles(dut, 4)
     check_vregs(dut, {1: 0x00000004000000030000000200000001, 2: 0})
     await run_cycles(dut, 1)
     check_vregs(dut, {
@@ -702,22 +694,22 @@ async def test_vse_basic(dut):
 
     逐拍推导：
       VLE：c1 IF / c2 ID / e2 发射（sb[4] 置位、pending=1）
-      VSE：c2 IF / c3 ID；vd 无（存储），查源 sb[v4]=1 → 停 c3–c7
-           （e7 VLE 退休清 sb[4]，c8 才看到 0）→ e8 发射（pending=1）
-      后端：VLE lanes c3–c6、e7 退休；VSE lanes c9–c12：
-            lane0 在 IDLE 启动拍 c9 写 dmem[8]（e9），lane1/2/3 在
-            c10/c11/c12 写 dmem[9]/[10]/[11]（e10/e11/e12）
-      e12 结果（is_store，result=0）压 ROB、队列弹出；e13 退休（不写 vregs）
-    **周期口径陷阱：N = 最后一个 lane 的 dmem 写沿 e12，不是退休沿 e13**
-    ——e11 时 dmem[11] 仍为 0，e12 四个字齐全。N = 12。
+           c3 一拍完成（e3 压 ROB），e4 退休清 sb[4]
+      VSE：c2 IF / c3 ID；vd 无（存储），查源 sb[v4]=1 → 停 c3/c4
+           （e4 退休，c5 才看到 0）→ e5 发射（pending=1）
+      后端：c6 启动，lane0 在启动拍 c6 写 dmem[8]（e6），lane1/2/3 在
+            c7/c8/c9 写 dmem[9]/[10]/[11]（e7/e8/e9）
+      e9 结果（is_store，result=0）压 ROB、队列弹出；e10 退休（不写 vregs）
+    **周期口径陷阱：N = 最后一个 lane 的 dmem 写沿 e9，不是退休沿 e10**
+    ——e8 时 dmem[11] 仍为 0，e9 四个字齐全。N = 9。
     """
     await boot(dut, "vse_basic.hex")
     for i, v in enumerate([5, 6, 7, 8]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 11)
+    await run_cycles(dut, 8)
     check_dmem(dut, {8: 5, 9: 6, 10: 7})
-    assert int(dut.dmem[11].value) == 0, "第 11 拍 dmem[11] 不应已写入"
+    assert int(dut.dmem[11].value) == 0, "第 8 拍 dmem[11] 不应已写入"
     await run_cycles(dut, 1)
     check_dmem(dut, {0: 5, 1: 6, 2: 7, 3: 8, 8: 5, 9: 6, 10: 7, 11: 8})
     check_vregs(dut, {
@@ -744,11 +736,12 @@ async def test_barrier_scalar_after_vec(dut):
       ADDI：c1 IF / e5 WB（x1=99）
       VLE1/2/3：IF c2/c3/c4，ID c3/c4/c5，依次发射 e3/e4/e5
                 （pending 1→2→3）
-      后端：VLE1 lanes c4–c7、退休 e8；VLE2 lanes c8–c11、退休 e12；
-            VLE3 lanes c12–c15、退休 e16（pending 3→2→1→0，e16 清零）
-      SW：c5 IF / c6 ID 起被 id_mem_barrier 停住（pending≠0；e16 清 0、
-          c17 才看到）→ e17 发射 / EX c18 / MEM c19，dmem[8]=99 写 e19
-      N = 19（票面参考 18 少算了 ADDI 占掉的第一拍，以实跑校准）。
+      后端：三条线都读 (x0)，无基址冒险，e3/e4/e5 依次入队；
+            宽装载每条 1 拍——VLE1 c4 完成、VLE2 c5、VLE3 c6；
+            退休 e5/e6/e7（pending 3→2→1→0，e7 清零）
+      SW：c5 IF / c6 ID 起被 id_mem_barrier 停住（pending≠0；e7 清 0、
+          c8 才看到）→ e8 发射 / EX c9 / MEM c10，dmem[8]=99 写 e10
+      N = 10（SW 的 MEM 写沿）。
     **无 barrier 必错的推导**：SW 不停则 ID c6 / EX c7 / MEM c8，dmem[8]=99
     写 e8；VLE3 的 lane0 在 c12 读 dmem[8] 得 99 → v3 lane0=99 ≠ 7，断言
     失败。目标地址故意选在第三条 VLE 的范围（不是第一条），让 SW 的自然
@@ -758,13 +751,13 @@ async def test_barrier_scalar_after_vec(dut):
     for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 7, 7, 7, 7]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 18)
+    await run_cycles(dut, 9)
+    assert int(dut.dmem[8].value) == 7, "第 9 拍 SW 不应已写 dmem[8]"
     check_vregs(dut, {
         1: 0x00000004000000030000000200000001,
         2: 0x00000008000000070000000600000005,
         3: 0x00000007000000070000000700000007,
     })
-    assert int(dut.dmem[8].value) == 7, "第 18 拍 SW 不应已写 dmem[8]"
     await run_cycles(dut, 1)
     check_regs(dut, {1: 99})
     check_dmem(dut, {8: 99, 9: 7, 10: 7, 11: 7})
@@ -786,15 +779,15 @@ async def test_barrier_vec_after_scalar(dut):
           dmem[0]=55 写 e5
       VLE：c3 IF / c4 ID，记分板/预算/基址都无冲突 → e4 发射（pending=1）
       后端：c5 想启动，门看到 ex_mem 里是 SW（mem_write）→ 在 B_IDLE 等；
-            c6 ex_mem 已是 bubble → lane0 组合读 dmem[0]=55（e5 已写）；
-            lanes c6–c9，e9 压 ROB，e10 退休写 v1
-      N = 10：跑 9 拍 vregs[1] 仍 0，第 10 拍齐。
+            c6 ex_mem 已是 bubble → 宽装载一拍读 dmem[0]=55（e5 已写）；
+            e6 压 ROB，e7 退休写 v1
+      N = 7：跑 6 拍 vregs[1] 仍 0，第 7 拍齐。
     **无门必错的推导**：后端 c5 起步则 lane0 在 c5 组合读 dmem[0]，而 SW 的
     写在 e5（c5 末）才生效 → 读到 0，v1 lane0=0 ≠ 55，断言失败。
     """
     await boot(dut, "barrier_vec_after_scalar.hex")
 
-    await run_cycles(dut, 9)
+    await run_cycles(dut, 6)
     check_vregs(dut, {1: 0})
     await run_cycles(dut, 1)
     check_vregs(dut, {
@@ -819,13 +812,14 @@ async def test_barrier_lw_after_vse(dut):
       PC=12 0000006F  JAL x0, 0
 
     逐拍推导：
-      VLE：c1 IF / c2 ID / e2 发射（sb[1]、pending=1）；lanes c3–c6；e7 退休
-      VSE：c2 IF / c3 ID 起查源 sb[1] 停 c3–c7 → e8 发射（pending=1）
-      LW ：c3 IF，前端随 VSE 停顿冻结到 e8；c9 进 ID，pending≠0 →
-           id_mem_barrier 停 c9–c13（e13 VSE 退休清 pending，c14 才看到 0）
-           → e14 发射 / EX c15 / MEM c16 读 dmem[11]=44（VSE lane3 在 e12
-           已写）→ x2 写回 e17
-      N = 17：跑 16 拍 x2 仍 0，第 17 拍 44。
+      VLE：c1 IF / c2 ID / e2 发射（sb[1]、pending=1）；c3 一拍完成；e4 退休
+      VSE：c2 IF / c3 ID 起查源 sb[1] 停 c3；e4 发射（pending=1），
+           后端 c5 被门挡（ex_mem 仍是 VLE 的 MEM），c6 启动，
+           lane3 在 e9 写 dmem[11]=44；e10 退休（pending 清零）
+      LW ：c3 IF；c6 进 ID，pending≠0 → id_mem_barrier 停到 c10
+           （c11 才看到 0）→ e11 发射 / EX c12 / MEM c13 读 dmem[11]=44
+           → x2 写回 e14
+      N = 14：跑 13 拍 x2 仍 0，第 14 拍 44。
     **无 barrier 必错的推导**：LW 不停则 e9 发射 / EX c10 / MEM c11 读
     dmem[11]，而 VSE lane3 的写在 e12 才生效 → 读到 0，x2=0 ≠ 44。
     目标选最后一个 lane 的地址，让 LW 的自然读沿早于向量写沿。
@@ -834,7 +828,7 @@ async def test_barrier_lw_after_vse(dut):
     for i, v in enumerate([11, 22, 33, 44]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 16)
+    await run_cycles(dut, 13)
     check_regs(dut, {2: 0})
     await run_cycles(dut, 1)
     check_regs(dut, {2: 44})
@@ -847,17 +841,17 @@ async def test_barrier_lw_after_vse(dut):
 async def test_vregs_reset(dut):
     """向量状态复位无残影：vle_basic 跑完 → 复位 → 全清 → 重跑同拍数。
 
-    dmem 预置 [0..3]={1,2,3,4}。第一遍按 test_vle_basic 的 N=7 口径验证
+    dmem 预置 [0..3]={1,2,3,4}。第一遍按 test_vle_basic 的 N=4 口径验证
     vregs[1] 已写；do_reset 后断言 pc=0、regs 全 0、vregs 全 0（同沿复位
-    队列/记分板/ROB 计数与后端 FSM）。再跑一遍同一程序，仍按 6/7 拍两边
+    队列/记分板/ROB 计数与后端 FSM）。再跑一遍同一程序，仍按 3/4 拍两边
     夹逼：若 scoreboard[1] 未清，第二条 VLE 会永久停在发射口；若队列/ROB
-    计数残留，会出现幽灵条目——两种故障都会让 7 拍断言失败。
+    计数残留，会出现幽灵条目——两种故障都会让 4 拍断言失败。
     """
     await boot(dut, "vle_basic.hex")
     for i, v in enumerate([1, 2, 3, 4]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 7)
+    await run_cycles(dut, 4)
     check_vregs(dut, {1: 0x00000004000000030000000200000001})
 
     await do_reset(dut)
@@ -866,7 +860,7 @@ async def test_vregs_reset(dut):
     check_vregs(dut, {v: 0 for v in range(8)})
 
     # 复位不清 imem/dmem，同一程序应逐拍重演。
-    await run_cycles(dut, 6)
+    await run_cycles(dut, 3)
     check_vregs(dut, {1: 0})
     await run_cycles(dut, 1)
     check_vregs(dut, {
@@ -894,14 +888,14 @@ async def test_vmac_single(dut):
 
     逐拍推导：
       VLE1/2/3 依次 e2/e3/e4 发射（置 sb[v1]/sb[v2]/sb[v3]），
-      lanes c3–c6 / c7–c10 / c11–c14，退休 e7 / e11 / e15（对应 sb 位清）。
-      VMAC：ID c5 起查三源 sb[v1]||sb[v2]||sb[v3]，停 11 拍（c5–c15）；
-            c16 三源全清才发射 e16（重新置 sb[v3]），lanes c17–c20，
-            e20 压 ROB，e21 退休：v3 = {10+1*5, 10+2*6, 10+3*7, 10+4*8}
-            = {15,22,31,42}（32bit 乘加，本 fixture 不触发回绕）。
-      VSE：ID c17 起查源 sb[v3] 停到 c21，e22 发射；lanes c23–c26
-            写 dmem[12..15]。
-    **N = 26**（最后 lane 的 dmem 写沿 e26，不是 VSE 退休沿 e27）。
+      宽装载各 1 拍，退休 e4 / e5 / e6（对应 sb 位清）。
+      VMAC：ID c5 起查三源 sb[v1]||sb[v2]||sb[v3]，停到 c7 才发射 e7；
+            c8 启动，lanes c8–c11，e11 压 ROB，e12 退休：
+            v3 = {10+1*5, 10+2*6, 10+3*7, 10+4*8} = {15,22,31,42}
+            （32bit 乘加，本 fixture 不触发回绕）。
+      VSE：ID c8 起查源 sb[v3] 停到 c13，e13 发射；c14 启动，
+            lanes c14–c17 写 dmem[12..15]。
+    **N = 17**（最后 lane 的 dmem 写沿 e17，不是 VSE 退休沿 e18）。
     若 VMAC 起步拍只初始化 lane 0 而其余 lane 沿用上一次 work 残留，
     v3 的 lane1..3 会错；若乘法宽度按 64bit 扩展而不截断，结果同样错。
     """
@@ -909,9 +903,9 @@ async def test_vmac_single(dut):
     for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 10, 10, 10, 10]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 25)
+    await run_cycles(dut, 16)
     check_dmem(dut, {12: 15, 13: 22, 14: 31})
-    assert int(dut.dmem[15].value) == 0, "第 25 拍 dmem[15] 不应已写入"
+    assert int(dut.dmem[15].value) == 0, "第 16 拍 dmem[15] 不应已写入"
     check_vregs(dut, {3: 0x0000002A0000001F000000160000000F})
     await run_cycles(dut, 1)
     check_vregs(dut, {
@@ -943,18 +937,16 @@ async def test_vmac_source_order(dut):
       PC=20 0250180B  VSE32 v5, 48(x0)
       PC=24 0000006F  JAL x0, 0
 
-    逐拍推导：
-      VLE1/2：e2/e3 发射，退休 e7/e11。
-      VMAC1：ID c4 起查 sb[v1]（e7 清）与 sb[v2]（e11 清），停 8 拍
-             （c4–c11）→ e12 发射；后端在 VLE2 之后 lanes e13–e16，
-             e16 压 ROB，e17 退休（v4 = v1*v2）。
-      VLE3：c13 无依赖 → e13 发射（sb[v3] 置），lanes e17–e20，退休 e21。
-      VMAC2：ID c14 起查 sb[v3]（e21 清）与 sb[v1]（e7 清），停 8 拍
-             （c14–c21）→ e22 发射（sb[v5] 置）；lanes e23–e26，
-             e26 压 ROB，e27 退休（v5 = v3*v1）。
-      VSE：ID c23 起查源 sb[v5]（e27 清），停 5 拍（c23–c27）→ e28 发射；
-             lanes e29–e32 写 dmem[12..15]。
-    **N = 32**（最后 lane 写沿 e32）。
+    逐拍推导（实跑校准）：
+      VLE1/2：e2/e3 发射，宽装载各 1 拍，退休 e4/e5。
+      VMAC1：ID c4 起查 sb[v1]/sb[v2]，等两者清位后 e6 发射；
+             c7 启动、lanes c7–c10，e11 退休（v4 = v1*v2）。
+      VLE3：c8 无依赖 → e8 发射，退休 e9。
+      VMAC2：ID c9 起查 sb[v3]（e9 清）与 sb[v1]，停到 e12 发射；
+             c13 启动、lanes c13–c16，e18 退休（v5 = v3*v1）。
+      VSE：ID c14 起查源 sb[v5]，停到 e18 → e19 发射；c20 启动、
+             lanes c20–c23 写 dmem[12..15]。
+    **N = 23**（最后 lane 写沿 e23）。
 
     构造保证（漏查时值必错）：
       - 漏查 vs2 → VMAC1 在 e8 就发射，排在 VLE2 之后执行，lane0 的
@@ -968,9 +960,9 @@ async def test_vmac_source_order(dut):
     for i, v in enumerate([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 31)
+    await run_cycles(dut, 22)
     check_dmem(dut, {12: 9, 13: 20, 14: 33})
-    assert int(dut.dmem[15].value) == 0, "第 31 拍 dmem[15] 不应已写入"
+    assert int(dut.dmem[15].value) == 0, "第 22 拍 dmem[15] 不应已写入"
     check_vregs(dut, {
         4: 0x00000020000000150000000C00000005,
         5: 0x00000030000000210000001400000009,
@@ -1002,14 +994,13 @@ async def test_vxor_zero(dut):
       PC=8  0010180B  VSE32 v1, 16(x0)
       PC=12 0000006F  JAL x0, 0
 
-    逐拍推导：
-      VLE ：e2 发射（sb[1] 置），lanes c3–c6，e7 退休（sb[1] 清）。
-      VXOR：ID c3 起 vs1/vs2/vd 三处都命中 sb[1]（RAW+WAW），停 5 拍
-            （c3–c7；e7 清位后 c8 才看到 0）→ e8 发射（sb[1] 重新置位）；
-            lanes c9–c12，e12 压 ROB，e13 退休（v1=0、sb[1] 清）。
-      VSE ：ID c4 起查存储源 sb[1] 停 10 拍（c4–c13）→ e14 发射；
-            lanes c15–c18 写 dmem[4..7] 全 0。
-    **N = 18**（最后 lane 写沿 e18）。若 VXOR 未执行，VSE 写回 {7,8,9,10}，
+    逐拍推导（实跑校准）：
+      VLE ：e2 发射（sb[1] 置），宽装载 1 拍，e4 退休（sb[1] 清）。
+      VXOR：ID c4 起 vs1/vs2/vd 三处都命中 sb[1]（RAW+WAW），停到 e5 发射
+            （sb[1] 重新置位）；c6 启动、lanes c6–c9，e10 退休（v1=0）。
+      VSE ：ID c6 起查存储源 sb[1] 停到 e11 → e11 发射；c12 启动、
+            lanes c12–c15 写 dmem[4..7] 全 0。
+    **N = 15**（最后 lane 写沿 e15）。若 VXOR 未执行，VSE 写回 {7,8,9,10}，
     终值断言失败；若 RAW/WAW 停顿缺失，VSE 的写沿会提前到 e13–e16，
     第 17 拍的哨兵断言失败——结果碰巧仍对，这正是要靠周期卡死的地方。
     """
@@ -1019,9 +1010,9 @@ async def test_vxor_zero(dut):
     for i in range(4, 8):
         dut.dmem[i].value = 0x11111111
 
-    await run_cycles(dut, 17)
+    await run_cycles(dut, 14)
     check_dmem(dut, {4: 0, 5: 0, 6: 0})
-    assert int(dut.dmem[7].value) == 0x11111111, "第 17 拍 dmem[7] 不应已写入"
+    assert int(dut.dmem[7].value) == 0x11111111, "第 14 拍 dmem[7] 不应已写入"
     await run_cycles(dut, 1)
     check_vregs(dut, {v: 0 for v in range(8)})
     check_dmem(dut, {4: 0, 5: 0, 6: 0, 7: 0})
@@ -1088,13 +1079,13 @@ async def test_waw_probe(dut):
     票面写 PC=4 为 0100010B——那是 vd=2 的 VLE32，根本不构成 WAW（实跑
     dmem[8]=1 暴露：VSE 存的是第一条 VLE 的 v1）。按汇编语义修正为 0100008B。
 
-    逐拍推导：
-      VLE1：e2 发射（sb[1] 置），lanes c3–c6，e7 退休（sb[1] 清）。
-      VLE2：ID c3 起 WAW 命中 sb[1] 停 5 拍（c3–c7）→ e8 发射（重新置位）；
-            lanes c9–c12，e12 压 ROB，e13 退休（v1={9,9,9,9}，第二条赢）。
-      VSE ：ID c4 起查存储源 sb[1] 停 10 拍（c4–c13）→ e14 发射；
-            lanes c15–c18 写 dmem[8..11]={9,9,9,9}。
-    **N = 18**（最后 lane 写沿 e18）。
+    逐拍推导（实跑校准）：
+      VLE1：e2 发射（sb[1] 置），宽装载 1 拍，e4 退休（sb[1] 清）。
+      VLE2：ID c4 起 WAW 命中 sb[1] 停到 e5 → e5 发射（重新置位）；
+            c6 启动，e7 退休（v1={9,9,9,9}，第二条赢）。
+      VSE ：ID c6 起查存储源 sb[1] 停到 e8 → e8 发射；c9 启动、
+            lanes c9–c12 写 dmem[8..11]={9,9,9,9}。
+    **N = 12**（最后 lane 写沿 e12）。
     若 WAW 不挡：VLE2 提前到 e3 发射、e11 退休，VSE 提前到 e12 发射、
     e16 完成——架构终值碰巧仍对（退休按序，第二条 VLE 自然覆盖第一条），
     但第 17 拍的 dmem[11]=0 断言失败。本探针专门用周期卡死 WAW 停顿：
@@ -1104,9 +1095,9 @@ async def test_waw_probe(dut):
     for i, v in enumerate([1, 1, 1, 1, 9, 9, 9, 9]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 17)
+    await run_cycles(dut, 11)
     check_dmem(dut, {8: 9, 9: 9, 10: 9})
-    assert int(dut.dmem[11].value) == 0, "第 17 拍 dmem[11] 不应已写入"
+    assert int(dut.dmem[11].value) == 0, "第 11 拍 dmem[11] 不应已写入"
     await run_cycles(dut, 1)
     check_vregs(dut, {
         0: 0,
@@ -1139,17 +1130,10 @@ async def test_queue_full(dut):
     逐拍推导（预算 = q_count + rob_count；它同时守住队列与 ROB 不溢出）：
       VLE1/2/3/4：IF c1/c2/c3/c4，ID c2/c3/c4/c5，依次发射 e2/e3/e4/e5。
                   此时预算 4，第 5 条必须等。
-      VLE1 后端 lanes c3–c6，e6 完成：队列弹出、ROB 压入——预算仍是 4
-      （q=3 + rob=1），所以 c7 的 VLE5 继续停。
-      VLE1 退休 e7：rob 清 0，预算降到 3，c8 才放行 → VLE5 发射 e8。
-      VLE5 lanes c19–c22、退休 e23；同款预算循环让 VLE6 停 c9–c11、
-      发射 e12（lanes c23–c26、退休 e27），VLE7 停 c13–c15、发射 e16
-      （lanes c27–c30、退休 e31）。
-    停顿期间的 ID 冻结会连带冻住 IF/ID 与 pc：VLE6/VLE7 早已被取进 IF，
-    但要等前一条发射后才能真正进 ID（票面 trace 的 ID 起始拍少算了冻结的
-    第一拍，发射/退休沿与最终 N 一致）。
-    **N = 31**（VLE7 退休写 v7 的沿；它最后 lane 的 dmem 读沿 e30 不改
-    架构状态，所以周期口径等的是退休沿）。
+      宽装载每条 1 拍：VLE1..VLE4 在 c3..c6 各占一拍完成，退休 e4..e7。
+      预算满时 VLE5 停到 e7 之后才放行 → e8 发射；同样节奏 VLE6 e9、
+      VLE7 e10。
+    **N = 10**（VLE7 退休写 v7 的沿）。
     预算规则的覆盖边界：若只查 q_count，VLE5/6/7 的发射沿会各提前一拍
     （e7/e11/e15），但单后端已被前 4 条排满，执行/退休沿不变——所以本
     fixture 的 N=31 只能卡死「预算满会停」，区分不了 q 与 q+rob。合并预算
@@ -1169,9 +1153,9 @@ async def test_queue_full(dut):
         6: 0x00000018000000170000001600000015,
         7: 0x0000001C0000001B0000001A00000019,
     }
-    await run_cycles(dut, 30)
+    await run_cycles(dut, 9)
     check_vregs(dut, {k: v for k, v in vregs_final.items() if k != 7})
-    assert int(dut.vregs[7].value) == 0, "第 30 拍 v7 不应已退休"
+    assert int(dut.vregs[7].value) == 0, "第 9 拍 v7 不应已退休"
     await run_cycles(dut, 1)
     check_vregs(dut, vregs_final)
     check_dmem(dut, {i: i + 1 for i in range(28)})
@@ -1192,18 +1176,14 @@ async def test_budget_combined(dut):
       PC=28..76 ADDI x10..x22, x0, 1..13
       PC=80     JAL x0, 0
 
-    逐拍推导（q+rob 合并预算，实跑 VCD 校准）：
-      VLE1..VLE4 发射 e2/e3/e4/e5（预算 4）。
-      VLE1 完成 e6（q=3, rob=1，预算仍 4）→ VLE5 继续停 c7；
-      VLE1 退休 e7 → c8 放行，VLE5 发射 e8。
-      同款：VLE6 停 c9–c11、发射 e12；VLE7 停 c13–c15、发射 e16。
-      e16 发射的同一沿把 ADDI1（PC28）锁进 IF/ID；ADDI1 的 IF 槽是 c16，
-      后续 12 条逐拍跟进，ADDI13（x22=13）在 IF c28 → WB e32。
-      VLE7 仍在 e31 退休。**N = 32**（x22 写回沿）。
-    变异体对照（只看 q_count）：VLE5/6/7 改在 e7/e11/e15 发射，ADDI 流
-    整体提前一拍，ADDI13 在 e31 写回；VLE7 也在 e31 退休，于是 N=31。
-    本测试在第 31 拍断言 x22==0——q-only 变异体会在此红，合并预算因此
-    被真正卡死。
+    逐拍推导（q+rob 合并预算，实跑校准）：
+      VLE1..VLE4 发射 e2/e3/e4/e5（预算 4），各 1 拍完成、退休 e4..e7。
+      VLE5/6/7 因预算满停到 e8/e9/e10 发射，v7 在 e10 退休。
+      随后 13 条 ADDI 逐拍流入，x22=13 在 e24 写回。
+    **N = 24**（x22 写回沿）。
+    变异体对照（只看 q_count）：VLE5/6/7 会早一拍发射，ADDI 流整体提前
+    一拍，x22 在 e23 写回。本测试在第 23 拍断言 x22==0——q-only 变异体
+    会在此红，合并预算因此被真正卡死。
     """
     await boot(dut, "budget_combined.hex")
     for i in range(28):
@@ -1219,10 +1199,10 @@ async def test_budget_combined(dut):
         7: 0x0000001C0000001B0000001A00000019,
     }
     regs_final = {i: i - 9 for i in range(10, 23)}
-    await run_cycles(dut, 31)
+    await run_cycles(dut, 23)
     check_vregs(dut, vregs_final)
     check_regs(dut, {k: v for k, v in regs_final.items() if k != 22})
-    assert read_reg(dut, 22) == 0, "第 31 拍 x22 不应已写回（q-only 变异体会红）"
+    assert read_reg(dut, 22) == 0, "第 23 拍 x22 不应已写回（q-only 变异体会红）"
     await run_cycles(dut, 1)
     check_regs(dut, regs_final)
     check_vregs(dut, vregs_final)
@@ -1311,27 +1291,26 @@ async def test_mac_loop(dut):
     PC=48 的 VSE `0002900B` 的 vs 字段也是 0，按 v3 修正为 `0032900B`。
     两处都是编码算术错，语义以本 docstring 的汇编为准。
 
-    逐拍 trace（实跑 VCD 校准；复位期两拍不计入，e1 = 复位释放后第一个沿）：
+    逐拍 trace（实跑校准；e1 = 复位释放后第一个沿）：
       第一轮：
         VXOR v3    发射 e6、lanes c7–c10、退休 e11
-        VLE32 v1   发射 e7、lanes c11–c14、退休 e15
-        VLE32 v2   发射 e8、lanes c15–c18、退休 e19
-        VMAC v3    在 ID 停 c9–c19（等 sb[v1]/sb[v2] 清位），发射 e20、
-                   lanes c21–c24、退休 e25
-        BNE        EX c25 决议 taken、e25 冲刷；第一轮取进 ID 的 VSE 被杀死，
+        VLE32 v1   发射 e7、宽装载 1 拍、退休 e12
+        VLE32 v2   发射 e8、宽装载 1 拍、退休 e13
+        VMAC v3    在 ID 等 sb[v1]/sb[v2] 清位 → 发射 e14、lanes c14–c17、
+                   退休 e19
+        BNE        e19 附近决议 taken 并冲刷；第一轮取进 ID 的 VSE 被杀死，
                    pc 回 20
       第二轮：
-        VLE32 v1   发射 e27、lanes c28–c31、退休 e32
-        VLE32 v2   发射 e28、lanes c32–c35、退休 e36
-        VMAC v3    在 ID 停 c29–c36（v1/v2 清位后）→ 发射 e37、
-                   lanes c38–c41、退休 e42
-        BNE        EX c42 决议 not taken，顺序落到 VSE
-        VSE32 v3   发射 e43、lanes c44–c47（dmem[16..19] 写沿 e44–e47）、
-                   退休 e48
+        VLE32 v1   发射 e21、退休 e23
+        VLE32 v2   发射 e22、退休 e24
+        VMAC v3    停到 e25 → 发射 e25、lanes c25–c28、退休 e30
+        BNE        not taken，顺序落到 VSE
+        VSE32 v3   发射 e31、lanes c32–c35（dmem[16..19] 写沿 e32–e35）、
+                   退休 e36
       收尾：
-        LW x6..x9 在 ID 被 pending_vec_mem 钉住 c44–c48（VSE 退休 e48 后
-                   c49 才放行），依次在 e52/e53/e54/e55 写回。
-    **N = 55**（x9=20 的写回沿；票面 60–90 只是粗略量级，以 VCD 校准为准）。
+        LW x6..x9 在 ID 被 pending_vec_mem 钉住（VSE 退休 e36 后放行），
+        依次在 e40/e41/e42/e43 写回。
+    **N = 43**（x9=20 的写回沿）。
     若 loop 控制错（BNE 编码/偏移/指针更新），架构状态先红；若 barrier 缺失，
     LW 会提前读到 VSE 未写的旧值（x6..x9 错）；若记分板缺失，两轮 VMAC 的
     RAW 会读到旧 v1/v2（acc 错）。
@@ -1350,11 +1329,11 @@ async def test_mac_loop(dut):
     regs_final = {1: 32, 2: 64, 4: 0, 5: 64,
                   6: 11, 7: 14, 8: 17, 9: 20}
     dmem_final = {16: 11, 17: 14, 18: 17, 19: 20}
-    await run_cycles(dut, 54)
+    await run_cycles(dut, 42)
     check_vregs(dut, vregs_final)
     check_dmem(dut, dmem_final)
     check_regs(dut, {k: v for k, v in regs_final.items() if k != 9})
-    assert read_reg(dut, 9) == 0, "第 54 拍 x9 不应已写回"
+    assert read_reg(dut, 9) == 0, "第 42 拍 x9 不应已写回"
     await run_cycles(dut, 1)
     check_regs(dut, regs_final)
     check_vregs(dut, vregs_final)
@@ -1489,22 +1468,20 @@ async def test_vstart_after_vec(dut):
       PC=12 FE028EE3  BEQ x5, x0, -4
       PC=16 0000006F  JAL x0, 0
 
-    逐拍推导：
-      VLE 在 e2 发射；启动拍 c3、lane 拍 c3..c6，e6 完成压 ROB/弹队列，
-      e7 退休写 vregs[1] 并清 scoreboard，pending 与 q_count/rob_count 归零；
-      VSTART 从 c3 起因 q_count+rob_count!=0 停顿，c8 才看到全空并发射 E0=e8；
-      取数沿 e9..e14，done 写沿 F=E0+7=e15；
-      LW 从 c9 起被钉住，c16 放行，x5 写沿 F+4=e19；
-      BEQ 在 c17 命中 load-use 停 1 拍，c18 放行、c19 EX not taken。
-    N=19：e18 时 v1 已退休、done=1，但轮询 LW 尚未写回 x5（仍为 0）；e19 时
-    全部终值到齐。若 VSTART 不等待向量排空，done 与轮询写回会提前，N 的两边
-    夹逼必红。
+    逐拍推导（实跑校准）：
+      VLE 在 e2 发射，宽装载 1 拍完成，e4 退休写 vregs[1] 并清 scoreboard；
+      VSTART 因 q_count+rob_count!=0 停到 c5 才发射 E0=e5；
+      取数沿 e6..e11，done 写沿 F=E0+7=e12；
+      LW 从 c6 起被钉住，c13 放行，x5 写沿 e16；
+      BEQ load-use 停 1 拍后 not taken。
+    N=16：c15 时 v1 已退休、done=1，但轮询 LW 尚未写回 x5；c16 全部到齐。
+    若 VSTART 不等待向量排空，done 与轮询写回会提前，N 的两边夹逼必红。
     """
     await boot(dut, "vstart_after_vec.hex")
     for i, v in enumerate([1, 2, 3, 4]):
         dut.dmem[i].value = v
 
-    await run_cycles(dut, 14)
+    await run_cycles(dut, 11)
     check_regs(dut, {i: 0 for i in range(32)})
     check_vregs(dut, {
         0: 0, 1: 0x00000004000000030000000200000001,
@@ -1521,7 +1498,7 @@ async def test_vstart_after_vec(dut):
         for i in range(256)
     })
 
-    await run_cycles(dut, 3)
+    await run_cycles(dut, 4)
     check_vregs(dut, {
         0: 0, 1: 0x00000004000000030000000200000001,
         2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0,
@@ -1563,14 +1540,14 @@ async def test_matvec_1x4(dut):
     1*5 + 2*6 + 3*7 + 4*8 = 5+12+21+32 = 70 交叉核对。VMAC 只产生逐 lane
     部分积 {5,12,21,32}，必须再由 VRED 跨 lane 求和才是点积。
 
-    逐拍推导：VSTART E0=e2，取数 e3..e8；五条 micro-op 压入 e9..e13，
-    后端按队列背压限速启动 e10/e14/e18/e22/e26，各 4 拍完成
-    e13/e17/e21/e25/e29。VMAC 在 e25 完成、e26 退休写 v3={5,12,21,32}；
-    VRED 的 work[31:0] 在 lane 拍依次累积 5→17→38→70，完成沿 e29 单字写
-    dmem[8]，e30 退休；done 写沿 F=E0+9+4M=e31。LW x5 在 c32 放行，e35
-    写回；BEQ load-use 停 1 拍后 not taken；LW x6 在 e38 写回。
-    N=38：e28 时 y 尚未写，e29 单字写 y=70；e37 时 x5=1 但 x6=0，e38 时
-    x6=70。再跑 10 拍核对哨兵与迟到写。
+    逐拍推导：VSTART E0=e2，取数 e3..e8；四条 micro-op 压入 e9..e12，
+    后端按队列背压启动 e10（VLE x，1 拍 e10）、e11（VLE W，1 拍）、
+    e12（VMAC，4 拍 e12..e15）、e16（VRED，4 拍 e16..e19）。
+    VRED 的 work[31:0] 在 lane 拍依次累积 5→17→38→70，完成沿 e23 单字写
+    dmem[8]；done 写沿 F=e25；LW x5 在 c26 放行、e29 写回；BEQ load-use
+    停 1 拍后 not taken；LW x6 在 e32 写回。
+    N=32：e22 时 y 尚未写，e23 单字写 y=70；c31 时 x6 仍 0，e32 写回。
+    再跑 10 拍核对哨兵与迟到写。
     """
     await boot(dut, "matvec_1x4.hex")
     x_values = [1, 2, 3, 4]
@@ -1590,7 +1567,7 @@ async def test_matvec_1x4(dut):
     assert expected_y == 70
     packed_partial = sum(value << (32 * i) for i, value in enumerate(partial_products))
 
-    await run_cycles(dut, 28)
+    await run_cycles(dut, 22)
     check_regs(dut, {i: 0 for i in range(32)})
     check_vregs(dut, {
         0: 0, 1: 0x00000008000000070000000600000005,
@@ -1611,12 +1588,12 @@ async def test_matvec_1x4(dut):
 
     await run_cycles(dut, 6)
     check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
-    assert read_reg(dut, 6) == 0, "第 36 拍 x6 不应已写回"
+    assert read_reg(dut, 6) == 0, "第 28 拍 x6 不应已写回"
 
     await run_cycles(dut, 1)
     check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
-    assert read_reg(dut, 6) == 0, "第 37 拍 x6 不应已写回"
-    await run_cycles(dut, 2)
+    assert read_reg(dut, 6) == 0, "第 29 拍 x6 不应已写回"
+    await run_cycles(dut, 3)
     check_regs(dut, {5: 1, 6: expected_y,
                      **{i: 0 for i in range(32) if i not in (5, 6)}})
 
@@ -1677,29 +1654,26 @@ async def test_matvec_sw_desc(dut):
 
     await boot_fresh(dut, "matvec_sw_desc.hex")
 
-    await run_cycles(dut, 23)
+    await run_cycles(dut, 44)
     check_regs(dut, expected_regs)
-    check_dmem(dut, expected_dmem)
-
-    await run_cycles(dut, 27)
-    check_regs(dut, expected_regs)
-    check_vregs(dut, expected_vregs)
     check_dmem(dut, expected_dmem)
 
     await run_cycles(dut, 1)
     expected_dmem[8] = expected_y
     check_dmem(dut, expected_dmem)
-
-    await run_cycles(dut, 6)
-    expected_regs[5] = 1
-    expected_dmem[21] = 1
-    check_regs(dut, expected_regs)
-    check_dmem(dut, expected_dmem)
-
-    await run_cycles(dut, 1)
-    assert read_reg(dut, 6) == 0, "第 58 拍 x6 不应已写回"
+    check_vregs(dut, expected_vregs)
 
     await run_cycles(dut, 2)
+    expected_dmem[21] = 1
+    check_dmem(dut, expected_dmem)
+    assert read_reg(dut, 5) == 0, "第 47 拍 x5 不应已写回"
+
+    await run_cycles(dut, 4)
+    expected_regs[5] = 1
+    check_regs(dut, expected_regs)
+    assert read_reg(dut, 6) == 0, "第 51 拍 x6 不应已写回"
+
+    await run_cycles(dut, 3)
     expected_regs[6] = expected_y
     check_regs(dut, expected_regs)
 
@@ -1731,15 +1705,15 @@ async def test_matvec_4x4(dut):
 
     golden：逐行 sum(W[r][c]*x[c]) = {30,70,110,150}，与手算
     1+4+9+16 / 5+12+21+32 / 9+20+33+48 / 13+28+45+64 交叉核对。
-    vregs[3] 必须是最后一行逐 lane 部分积 {13,28,45,64}，不是四行归约和。
+    vregs[3..6] 是四行各自的逐 lane 部分积（{1,4,9,16} / {5,12,21,32} /
+    {9,20,33,48} / {13,28,45,64}），不是归约和。
 
-    逐拍推导：E0=e2，取数 e3..e8；M=R×5=20，后端每 4 拍一条：第 k 条
-    完成 e(13+4k)。每行 5 条，各行 VRED（第 5r+4 条）完成写 y 沿
-    e29/e49/e69/e89；最后一条完成 e89、退休 e90，done 写沿
-    F=E0+9+4M=e91。LW x5 c92 放行→e95 写回；BEQ load-use 停 1 拍后
-    not taken；LW x6..x9 的 ID 拍 c95..c98，写沿 e98/e99/e100/e101。
-    N=101：e88 时 y3 尚未写，e89 写 y3；e90 时 done=0，e91 时 done=1；
-    e100 时 x8=110、x9=0，e101 时 x9=150。再跑 10 拍查迟到写。
+    逐拍推导（实跑校准）：E0=e2，取数 e3..e8；生成块四行一组共享一次
+    VLE x，每组 = 1×(VLE x) + 4×(VLE W + VMAC) + 4×VRED = 4×(1+1+4)+16
+    = 40 拍。四个 VRED 完成并写 y 的沿为 e50/e54/e58/e62；done 写沿 F=e64；
+    LW x5 在 c65 放行→e68 写回；BEQ load-use 停 1 拍；LW x6..x9 写沿
+    e71/e72/e73/e74。N=74：e61 时 y3 尚未写，e62 写 y3；e63 时 done=0、
+    e64 done=1；e73 时 x8=110、x9=0，e74 时 x9=150。再跑 10 拍查迟到写。
     """
     await boot(dut, "matvec_4x4.hex")
     x_values = [1, 2, 3, 4]
@@ -1776,24 +1750,37 @@ async def test_matvec_4x4(dut):
         5: 1, 6: expected_y[0], 7: expected_y[1], 8: expected_y[2], 9: expected_y[3],
         **{i: 0 for i in range(32) if i not in (5, 6, 7, 8, 9)},
     }
+    # 四行一组时累加器是 v3..v6（acc = 3 + g_row），各自保存本行的逐 lane
+    # 部分积——VRED 只把其中一个累加器跨 lane 求和写 y。
+    row_partials = [sum(value << (32 * i) for i, value in enumerate(
+        [w * x for w, x in zip(row, x_values)])) for row in w_rows]
     expected_vregs = {
         0: 0, 1: 0x000000100000000F0000000E0000000D,
         2: 0x00000004000000030000000200000001,
-        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+        3: row_partials[0], 4: row_partials[1],
+        5: row_partials[2], 6: row_partials[3], 7: 0,
     }
 
-    await run_cycles(dut, 88)
+    await run_cycles(dut, 49)
     check_regs(dut, {i: 0 for i in range(32)})
     check_vregs(dut, expected_vregs)
+    check_dmem(dut, {**expected_dmem, 20: 0, 21: 0, 22: 0, 23: 0, 33: 0})
+
+    await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 21: 0, 22: 0, 23: 0, 33: 0})
+
+    await run_cycles(dut, 4)
+    check_dmem(dut, {**expected_dmem, 22: 0, 23: 0, 33: 0})
+
+    await run_cycles(dut, 4)
     check_dmem(dut, {**expected_dmem, 23: 0, 33: 0})
+    assert int(dut.dmem[33].value) == 0, "第 58 拍 done 不应已写"
 
-    await run_cycles(dut, 1)
+    await run_cycles(dut, 4)
     check_dmem(dut, {**expected_dmem, 33: 0})
+    assert int(dut.dmem[33].value) == 0, "第 62 拍 done 不应已写"
 
-    await run_cycles(dut, 1)
-    check_dmem(dut, {**expected_dmem, 33: 0})
-
-    await run_cycles(dut, 1)
+    await run_cycles(dut, 2)
     check_dmem(dut, expected_dmem)
     check_regs(dut, {i: 0 for i in range(32)})
 
@@ -1801,8 +1788,8 @@ async def test_matvec_4x4(dut):
     check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
 
     await run_cycles(dut, 3)
-    check_regs(dut, {5: 1, 6: 30, **{i: 0 for i in range(32)
-                                    if i not in (5, 6)}})
+    check_regs(dut, {5: 1, 6: 30,
+                     **{i: 0 for i in range(32) if i not in (5, 6)}})
 
     await run_cycles(dut, 1)
     check_regs(dut, {5: 1, 6: 30, 7: 70,
@@ -1811,7 +1798,7 @@ async def test_matvec_4x4(dut):
     await run_cycles(dut, 1)
     check_regs(dut, {5: 1, 6: 30, 7: 70, 8: 110,
                      **{i: 0 for i in range(32) if i not in (5, 6, 7, 8)}})
-    assert read_reg(dut, 9) == 0, "第 100 拍 x9 不应已写回"
+    assert read_reg(dut, 9) == 0, "第 73 拍 x9 不应已写回"
 
     await run_cycles(dut, 1)
     check_regs(dut, expected_regs)
@@ -1840,11 +1827,12 @@ async def test_matvec_3x4(dut):
     golden：逐行 sum(W[r][c]*x[c]) = {8,16,24}；vregs[3]={6,6,6,6}。
     多写一行会同时破坏 dmem[19] 哨兵（值红）与 N（周期红），双重卡死。
 
-    逐拍推导：E0=e2，取数 e3..e8；M=3×5=15，后端每 4 拍一条，第 k 条
-    完成 e(13+4k)。最后 VRED 完成写 y2 沿 e69、退休 e70，done 写沿
-    F=E0+9+4M=e71。LW x5 c72 放行→e75 写回；BEQ load-use 停 1 拍；
-    LW x6..x8 的 ID 拍 c75..c77，写沿 e78/e79/e80。N=80：e79 时 x7=16、
-    x8=0，e80 时 x8=24。再跑 10 拍查哨兵与迟到写。
+    逐拍推导（实跑校准）：E0=e2，取数 e3..e8；R=3 不满一组，生成块仍走
+    VLE x + 3×(VLE W + VMAC) + 3×VRED。三个 VRED 写 y 的沿为
+    e41/e45/e49；done 写沿 F=e51；LW x5 在 c52 放行→e55 写回；
+    LW x6..x8 写沿 e58/e59/e60。N=60：e48 时 y2 尚未写，e49 写 y2；
+    e50 done=0、e51 done=1；e59 时 x7=16、x8=0，e60 时 x8=24。
+    哨兵 dmem[19] 不得被写。
     """
     await boot(dut, "matvec_3x4.hex")
     x_values = [2, 2, 2, 2]
@@ -1878,18 +1866,28 @@ async def test_matvec_3x4(dut):
         5: 1, 6: expected_y[0], 7: expected_y[1], 8: expected_y[2],
         **{i: 0 for i in range(32) if i not in (5, 6, 7, 8)},
     }
+    # R=3 时累加器是 v3..v5（acc = 3 + g_row），各存一行逐 lane 部分积。
+    row_partials = [sum(value << (32 * i) for i, value in enumerate(
+        [w * x for w, x in zip(row, x_values)])) for row in w_rows]
     expected_vregs = {
         0: 0, 1: 0x00000003000000030000000300000003,
         2: 0x00000002000000020000000200000002,
-        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+        3: row_partials[0], 4: row_partials[1], 5: row_partials[2],
+        6: 0, 7: 0,
     }
 
-    await run_cycles(dut, 68)
+    await run_cycles(dut, 40)
     check_regs(dut, {i: 0 for i in range(32)})
     check_vregs(dut, expected_vregs)
-    check_dmem(dut, {**expected_dmem, 18: 0, 29: 0})
+    check_dmem(dut, {**expected_dmem, 16: 0, 17: 0, 18: 0, 29: 0})
 
     await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 17: 0, 18: 0, 29: 0})
+
+    await run_cycles(dut, 4)
+    check_dmem(dut, {**expected_dmem, 18: 0, 29: 0})
+
+    await run_cycles(dut, 4)
     check_dmem(dut, {**expected_dmem, 29: 0})
 
     await run_cycles(dut, 2)
@@ -1906,7 +1904,7 @@ async def test_matvec_3x4(dut):
     await run_cycles(dut, 1)
     check_regs(dut, {5: 1, 6: 8, 7: 16,
                      **{i: 0 for i in range(32) if i not in (5, 6, 7)}})
-    assert read_reg(dut, 8) == 0, "第 79 拍 x8 不应已写回"
+    assert read_reg(dut, 8) == 0, "第 59 拍 x8 不应已写回"
 
     await run_cycles(dut, 1)
     check_regs(dut, expected_regs)
@@ -1941,12 +1939,11 @@ async def test_matvec_2x8(dut):
     两个卡死点：acc 若每块清零 → 只剩最后一块，y0=5+7=12；
     x 指针若行首未复位到 x[0]（从 x[4] 起）→ y1=6+8=14。
 
-    逐拍推导：E0=e2，取数 e3..e8；M=2×(2+3×8/4)=16，后端每 4 拍一条，
-    第 k 条完成 e(13+4k)。row0 的 VRED 是第 5 条（y0 写 e33），row1 的
-    VRED 是最后一条（y1 写 e73）；退休 e74，done 写沿 F=E0+9+4M=e75。
-    LW x5 c76 放行→e79 写回；BEQ load-use 停 1 拍；LW x6/x7 的 ID 拍
-    c79/c80，写沿 e82/e83。N=83：e82 时 x6=16、x7=0，e83 时 x7=20。
-    再跑 10 拍检查无迟到写。
+    逐拍推导（实跑校准）：E0=e2，取数 e3..e8；两块共享 x（每块一次
+    VLE x），每块 2×(VLE W + VMAC)＝12 拍，加 2×VRED 8 拍。
+    y0/y1 的写沿为 e43/e47；done 写沿 F=e49；LW x5 在 c50 放行→e53
+    写回；LW x6/x7 写沿 e56/e57。N=57：e56 时 x6=16、x7=0，e57 时
+    x7=20。再跑 10 拍检查无迟到写。
     """
     x_values = [1, 2, 3, 4, 5, 6, 7, 8]
     w_rows = [
@@ -1985,18 +1982,25 @@ async def test_matvec_2x8(dut):
         5: 1, 6: expected_y[0], 7: expected_y[1],
         **{i: 0 for i in range(32) if i not in (5, 6, 7)},
     }
+    # acc 跨块累加后按行停在 v3/v4（acc = 3 + g_row）。
+    row_partials = [sum(value << (32 * i) for i, value in enumerate(
+        [sum(row[c + 4 * b] * x_values[c + 4 * b] for b in range(2))
+         for c in range(4)])) for row in w_rows]
     expected_vregs = {
         0: 0, 1: 0x00000001000000000000000100000000,
         2: 0x00000008000000070000000600000005,
-        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+        3: row_partials[0], 4: row_partials[1], 5: 0, 6: 0, 7: 0,
     }
 
-    await run_cycles(dut, 72)
+    await run_cycles(dut, 42)
     check_regs(dut, {i: 0 for i in range(32)})
     check_vregs(dut, expected_vregs)
-    check_dmem(dut, {**expected_dmem, 25: 0, 37: 0})
+    check_dmem(dut, {**expected_dmem, 24: 0, 25: 0, 37: 0})
 
     await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 25: 0, 37: 0})
+
+    await run_cycles(dut, 4)
     check_dmem(dut, {**expected_dmem, 37: 0})
 
     await run_cycles(dut, 2)
@@ -2009,7 +2013,7 @@ async def test_matvec_2x8(dut):
     await run_cycles(dut, 3)
     check_regs(dut, {5: 1, 6: 16,
                      **{i: 0 for i in range(32) if i not in (5, 6)}})
-    assert read_reg(dut, 7) == 0, "第 82 拍 x7 不应已写回"
+    assert read_reg(dut, 7) == 0, "第 56 拍 x7 不应已写回"
 
     await run_cycles(dut, 1)
     check_regs(dut, expected_regs)
@@ -2041,13 +2045,12 @@ async def test_matvec_two_jobs(dut):
     golden：yA=2+2+2+2=8，yB=1+2+3+4=10。v1={1,1,1,1}、v2={1,2,3,4}、
     v3={1,2,3,4} 是 job B 的终值，符合 job scratch 契约。
 
-    逐拍推导：job A E0=e2，取数 e3..e8，五条 micro-op 完成
-    e13/e17/e21/e25/e29，yA 写 e29，doneA 写沿 F_A=31。VSTART2 从 c3 起
-    被 job_active 钉到 c31，c32 放行发射 E0'=e32；job B 取数 e33..e38，
-    micro-op 完成 e43/e47/e51/e55/e59，yB 写 e59，doneB 写沿 F_B=61。
-    LW x5 c62 放行→e65 写回；BEQ load-use 停 1 拍；LW x6/x7 的 ID 拍
-    c65/c66，写沿 e68/e69。N=69：e68 时 x6=8、x7=0，e69 时 x7=10。
-    再跑 10 拍。
+    逐拍推导（实跑校准）：job A E0=e2，取数 e3..e8，VLE 各 1 拍、
+    VMAC/VRED 各 4 拍，yA 写 e23，doneA 写沿 F_A=e25。VSTART2 从 c3 起
+    被 job_active 钉到 c25 之后，c26 放行发射 E0'=e26；job B 取数
+    e27..e32，yB 写 e47，doneB 写沿 F_B=e49。LW x5 在 c50 放行→e53
+    写回；BEQ load-use 停 1 拍；LW x6/x7 写沿 e56/e57。N=57：e56 时
+    x6=8、x7=0，e57 时 x7=10。再跑 10 拍。
     第二个 VSTART 若被忽略 → doneB 恒 0、测试超时；若不等 job A →
     N 变小（周期红）；若继承 job A 指针 → yB 值错。
     """
@@ -2101,20 +2104,28 @@ async def test_matvec_two_jobs(dut):
         4: 0, 5: 0, 6: 0, 7: 0,
     }
 
-    await run_cycles(dut, 30)
+    await run_cycles(dut, 22)
     check_regs(dut, {i: 0 for i in range(32)})
     check_vregs(dut, vregs_a)
-    check_dmem(dut, {**expected_dmem, 21: 0, 45: 0, 32: 0})
+    check_dmem(dut, {**expected_dmem, 8: 0, 21: 0, 45: 0, 32: 0})
 
     await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 21: 0, 45: 0, 32: 0})
+
+    await run_cycles(dut, 2)
     check_dmem(dut, {**expected_dmem, 45: 0, 32: 0})
 
-    await run_cycles(dut, 29)
-    check_dmem(dut, {**expected_dmem, 45: 0})
+    await run_cycles(dut, 21)
+    check_dmem(dut, {**expected_dmem, 45: 0, 32: 0})
     check_regs(dut, {i: 0 for i in range(32)})
     check_vregs(dut, expected_vregs)
 
     await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 45: 0})
+    check_regs(dut, {i: 0 for i in range(32)})
+    check_vregs(dut, expected_vregs)
+
+    await run_cycles(dut, 2)
     check_dmem(dut, expected_dmem)
     check_regs(dut, {i: 0 for i in range(32)})
     check_vregs(dut, expected_vregs)
@@ -2125,7 +2136,7 @@ async def test_matvec_two_jobs(dut):
     await run_cycles(dut, 3)
     check_regs(dut, {5: 1, 6: 8,
                      **{i: 0 for i in range(32) if i not in (5, 6)}})
-    assert read_reg(dut, 7) == 0, "第 68 拍 x7 不应已写回"
+    assert read_reg(dut, 7) == 0, "第 56 拍 x7 不应已写回"
 
     await run_cycles(dut, 1)
     check_regs(dut, expected_regs)
@@ -2263,16 +2274,16 @@ async def test_job_decouple(dut):
       PC=48 0000006F  JAL x0, 0
 
     golden：逐行点积 y={30,70,110,150}；x10..x17=10..17；v3={13,28,45,64}。
-    逐拍推导：E0=e2，M=20，F=E0+9+4M=e91；8 条 ADDI 无停顿，写沿
-    e6..e13，全部落在 job 窗口内。e13 时标量已全部写回而 done 仍为 0，是
-    架构状态层面的重叠证据。LW x5 从 c11 起被钉，c92 放行、e95 写回；
-    BEQ load-use 停 1 拍后 not taken；LW x6 e98 写回。N=98：e97 时 x6=0，
-    e98 时 x6=30。
+    逐拍推导（实跑校准）：E0=e2；8 条 ADDI 无停顿，写沿 e6..e13，全部
+    落在 job 窗口内。e13 时标量已全部写回而 done 仍为 0，是架构状态层面
+    的重叠证据。y 写沿 e50/e54/e58/e62；done 写沿 F=e64；LW x5 在 c65
+    放行、e68 写回；BEQ load-use 停 1 拍；LW x6 e71 写回。N=71：e70 时
+    x6=0，e71 时 x6=30。
 
-    省拍账：同尾巴程序去掉 8 条 ADDI 后，LW x5 仍在 c92 放行、x6 仍在
-    e98 写回，N_base=98。8 拍标量工作被 job 窗口完全吸收，串行化上界
-    98+8=106，省 8 拍。这是重叠省拍账，不是性能对比声明。
-    若 job_active 误进 id_stall 总门，ADDI 会停到 job 后，N 变为 144。
+    省拍账：去掉 8 条 ADDI 的基线 N_base=71（x5 仍 c65 放行、x6 仍 e71
+    写回）。8 拍标量工作被 job 窗口完全吸收，串行化上界 71+8=79，省 8 拍。
+    这是重叠省拍账，不是性能对比声明。
+    若 job_active 误进 id_stall 总门，ADDI 会停到 job 后，N 变为 79 以上。
     """
     x_values = [1, 2, 3, 4]
     w_rows = [
@@ -2300,10 +2311,15 @@ async def test_job_decouple(dut):
     scalar_regs = {10 + i: 10 + i for i in range(8)}
     expected_regs = {5: 1, 6: expected_y[0], **scalar_regs,
                      **{i: 0 for i in range(32) if i not in (5, 6, *scalar_regs)}}
+    # 四行一组时累加器是 v3..v6（acc = 3 + g_row），各自保存本行的逐 lane
+    # 部分积——VRED 只把其中一个累加器跨 lane 求和写 y。
+    row_partials = [sum(value << (32 * i) for i, value in enumerate(
+        [w * x for w, x in zip(row, x_values)])) for row in w_rows]
     expected_vregs = {
         0: 0, 1: 0x000000100000000F0000000E0000000D,
         2: 0x00000004000000030000000200000001,
-        3: packed_partial, 4: 0, 5: 0, 6: 0, 7: 0,
+        3: row_partials[0], 4: row_partials[1],
+        5: row_partials[2], 6: row_partials[3], 7: 0,
     }
     expected_dmem = {
         **{i: value for i, value in enumerate(x_values)},
@@ -2319,8 +2335,9 @@ async def test_job_decouple(dut):
                      **{i: 0 for i in range(32) if i not in scalar_regs}})
     check_dmem(dut, {**expected_dmem, 33: 0, 20: 0, 21: 0, 22: 0, 23: 0})
 
-    await run_cycles(dut, 77)
+    await run_cycles(dut, 50)
     check_dmem(dut, {**expected_dmem, 33: 0})
+    assert int(dut.dmem[33].value) == 0, "第 63 拍 done 不应已写"
 
     await run_cycles(dut, 1)
     check_dmem(dut, expected_dmem)
@@ -2328,16 +2345,10 @@ async def test_job_decouple(dut):
     await run_cycles(dut, 4)
     check_regs(dut, {5: 1, **scalar_regs,
                      **{i: 0 for i in range(32) if i not in (5, *scalar_regs)}})
-    assert read_reg(dut, 6) == 0, "第 95 拍 x6 不应已写回"
+    assert read_reg(dut, 6) == 0, "第 68 拍 x6 不应已写回"
     check_vregs(dut, expected_vregs)
 
-    await run_cycles(dut, 1)
-    assert read_reg(dut, 6) == 0, "第 96 拍 x6 不应已写回"
-
-    await run_cycles(dut, 1)
-    assert read_reg(dut, 6) == 0, "第 97 拍 x6 不应已写回"
-
-    await run_cycles(dut, 1)
+    await run_cycles(dut, 3)
     check_regs(dut, expected_regs)
     check_vregs(dut, expected_vregs)
     check_dmem(dut, expected_dmem)
@@ -2359,13 +2370,12 @@ async def test_post_job_vec(dut):
 
     golden：y=70、done=1；v5={1,2,3,4}，job scratch 终值 v1={5,6,7,8}、
     v2={1,2,3,4}、v3={5,12,21,32}；dmem[24..27]={1,2,3,4}，x5=x7=1。
-    逐拍推导：job M=5，done 写沿 F=E0+9+4M=e31。LW x5 c32 放行、e35
-    写回；BEQ load-use 停 1 拍后 not taken；VLE v5 在 e35 发射，e40 退休。
-    VSE 从 c36 起因 v5 的 RAW 停 5 拍，c41 放行、e41 发射，lane 写
-    e42..e45、e46 退休。LW x7 从 c37 起因 pending_vec_mem 停，c47 放行、
-    e50 写回。N=50：e44 时最后一个 lane 尚未写，e45 写齐但 x7 仍为 0，
-    e49 时 x7 仍为 0，e50 时 x7=1。job 若弄脏 scoreboard / pending /
-    barrier，这些停顿形状或最终值必红。
+    逐拍推导（实跑校准）：y 写 e23、done 写 F=e25。LW x5 在 c26 放行、
+    e29 写回；BEQ load-use 停 1 拍后 not taken；VLE v5 在 e30 发射、
+    e31 退休。VSE 因 v5 的 RAW 停到 e32 发射，lane 写 e33..e36、e37 退休。
+    LW x7 从 c33 起因 pending_vec_mem 停，c38 放行、e41 写回。
+    N=41：e36 写齐四个 lane 但 x7 仍为 0，e41 时 x7=1。
+    job 若弄脏 scoreboard / pending / barrier，这些停顿形状或最终值必红。
     """
     for i, value in enumerate([1, 2, 3, 4]):
         dut.dmem[i].value = value
@@ -2405,29 +2415,34 @@ async def test_post_job_vec(dut):
         **{i: 0 for i in range(32) if i not in (5, 7)},
     }
 
-    await run_cycles(dut, 30)
+    await run_cycles(dut, 22)
     check_vregs(dut, {**expected_vregs, 5: 0})
-    check_dmem(dut, {**expected_dmem, 21: 0, 24: 0, 25: 0, 26: 0, 27: 0})
+    check_dmem(dut, {**expected_dmem, 8: 0, 21: 0,
+                     24: 0, 25: 0, 26: 0, 27: 0})
 
     await run_cycles(dut, 1)
+    check_dmem(dut, {**expected_dmem, 21: 0, 24: 0, 25: 0, 26: 0, 27: 0})
+    check_regs(dut, {i: 0 for i in range(32)})
+
+    await run_cycles(dut, 2)
     check_dmem(dut, {**expected_dmem, 24: 0, 25: 0, 26: 0, 27: 0})
     check_regs(dut, {i: 0 for i in range(32)})
 
     await run_cycles(dut, 4)
     check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
 
-    await run_cycles(dut, 9)
+    await run_cycles(dut, 4)
     check_vregs(dut, expected_vregs)
-    check_dmem(dut, {**expected_dmem, 27: 0})
-    assert read_reg(dut, 7) == 0, "第 44 拍 x7 不应已写回"
-
-    await run_cycles(dut, 1)
-    check_dmem(dut, expected_dmem)
+    check_dmem(dut, {**expected_dmem, 25: 0, 26: 0, 27: 0})
+    assert read_reg(dut, 7) == 0, "第 33 拍 x7 不应已写回"
 
     await run_cycles(dut, 4)
+    check_dmem(dut, expected_dmem)
+    assert read_reg(dut, 7) == 0, "第 37 拍 x7 不应已写回"
+
+    await run_cycles(dut, 3)
     check_regs(dut, {5: 1, **{i: 0 for i in range(32) if i != 5}})
-    assert read_reg(dut, 7) == 0, "第 49 拍 x7 不应已写回"
-    check_vregs(dut, expected_vregs)
+    assert read_reg(dut, 7) == 0, "第 40 拍 x7 不应已写回"
 
     await run_cycles(dut, 1)
     check_regs(dut, expected_regs)

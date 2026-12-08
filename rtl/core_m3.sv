@@ -282,15 +282,32 @@ module core_top #(
     // ponytail: 省掉描述符数据寄存器的复位树。天花板是复位后不能靠观测
     // 描述符寄存器判断状态；升级路径：若需要确定性上电快照，再补显式复位。
     logic [2:0]  fcnt;
-    logic [2:0]  gen_step;  // 0..4：VXOR / VLE W / VLE x / VMAC / VRED
+    logic [2:0]  gen_step;  // 生成阶段，见 PH_* 局部参数
+    // 05 票：四行一组共享一次 x 装载。组内四行各自持有一个 acc（v3..v6），
+    // 块循环在外、行循环在内，同一块的 x 只装一次。
+    localparam logic [2:0] PH_ZERO    = 3'd0,  // 组首逐行 VXOR 清零 acc
+                           PH_LOADX   = 3'd1,  // VLE v2, x 块（四行共用）
+                           PH_ROWLOAD  = 3'd2,  // VLE v1, 当前行权重块
+                           PH_MAC     = 3'd3,  // VMAC acc, v1, v2
+                           PH_RED     = 3'd4;  // 组尾逐行 VRED 写 y
+    logic [1:0]  g_row;      // 组内行号 0..3
     // 行主序下 W[r][0] 的地址可递推为 w_base + r*K；只做 +=K，不建乘法器。
-    // R 不必是 lane 数的倍数：lane 只并行行内归约，y 的输出始终逐字写。
-    // row_cnt 同时作为 y[r] 的行偏移。宽度是 AW：行号与字索引同宽，y[r] 的
-    // 加法不会在低位截断；回绕仍存在，但只在软件给出超出存储的 R 时才会发生。
-    logic [AW-1:0] row_cnt, w_row_ptr;
-    // K>4 时，每行拆成多个 4 元素块。acc 只在行首清零、跨块保持；
-    // 权重与输入块指针每块 +=4，输入指针每行重新回到 desc_in_w。
+    // row_cnt 是组首行号（0/4/8/…），同时是 y 的行偏移；w_grp_ptr 是组首行的
+    // W 基址，w_row_ptr 是组内当前行的 W 基址。宽度是 AW：行号与字索引同宽，
+    // y[r] 的加法不会在低位截断。
+    logic [AW-1:0] row_cnt, w_grp_ptr, w_row_ptr;
+    // K>4 时，每行拆成多个 4 元素块。acc 跨块保持；权重与输入块指针每块 +=4。
     logic [AW-1:0] chunk_cnt, w_chunk_ptr, x_chunk_ptr, chunks_minus1;
+    // 组内实际行数：最后一组可能不足 4 行（R=10 → 4+4+2）。row_cnt 是 4 的
+    // 倍数，所以差值的低 3 位就是剩余行数；差值 >4 时取 4。
+    logic [2:0] rows_in_grp;
+    always_comb begin
+        if (desc_r - 32'(row_cnt) > 32'd4) begin
+            rows_in_grp = 3'd4;
+        end else begin
+            rows_in_grp = desc_r[2:0] - row_cnt[2:0];
+        end
+    end
     logic [AW-1:0] desc_in_w, desc_w_w, desc_out_w;
     logic [31:0] desc_k, desc_r, desc_done;
     logic [AW-1:0] desc_fetch_word;
@@ -706,6 +723,7 @@ module core_top #(
     // 模块级：generate 块内声明的信号对兄弟块不可见。
     logic        rob_retire;   // ROB 队头 done：退休沿
     logic        be_start;     // IDLE 且队头可启动：本拍组合执行 lane 0
+    logic        be_wide_load; // VLE：启动拍一次搬 4 字（05 票），完成沿同拍
     logic        fsm_push;     // 命令流本拍想压一条指令进队列
 
     // 向量→dmem 的耦合写口。原先 VSE 逐 lane 写 / VRED 完成沿写 / job done
@@ -945,7 +963,7 @@ module core_top #(
     // 里可读、周期可手推。升级路径是多 lane 并行（4 个 dmem 读口 / 拆分
     // work 寄存器）或多执行单元，M2 不做。
 
-    logic        be_complete;  // 后端完成拍（lane 3）：该拍末沿弹队列 + 压 ROB
+    logic        be_complete;  // 后端完成拍：该拍末沿弹队列 + 压 ROB
     logic        be_active;    // 本拍后端在动（启动拍或 RUN 拍）
     logic        be_head_store;
     logic [1:0]  be_lane;
@@ -957,9 +975,14 @@ module core_top #(
     vec_q_t      fsm_q_push;
     rob_t        be_rob_push;
 
-    // 完成沿 = 队头指令的 lane 3 结束。弹出跟完成走而不是跟启动走：
-    // 启动拍之后条目还得留着给 lane 1..3 读地址。
-    assign be_complete = (bstate == B_RUN) && (lane_cnt == 2'd3);
+    // 完成沿有两种：
+    //   - 装载（VLE）：启动拍读满 4 字即完成，同一沿弹队列 + 压 ROB；
+    //   - 其余（VSE/VMAC/VXOR/VRED）：lane 3 结束的沿才完成。
+    // 弹出跟完成走而不是跟启动走：计算类指令启动拍之后条目还得留着给
+    // lane 1..3 读地址。
+    assign be_wide_load = (q[0].op == OP_VLE);
+    assign be_complete = (be_start && be_wide_load) ||
+                         ((bstate == B_RUN) && (lane_cnt == 2'd3));
 
     // 退休条件：ROB 非空且队头 done。rob_count 门是必需的——rob 数组本身
     // 不复位（省 4 个 135bit 寄存器的复位逻辑），复位后数组里可能残留
@@ -1042,7 +1065,10 @@ module core_top #(
         // 旧 work——那会差最后一个 lane（本设计最容易差一拍的地方）。
         work_next = work;
         case (q[0].op)
-            OP_VLE: work_next[32 * be_lane +: 32] = be_lane_rdata;
+            // 装载一次搬 4 个连续字：dmem 索引加 1/2/3 只在本拍组合路径上，
+            // 结果整体写进 work_next（宽装载不经过 lane 循环）。
+            OP_VLE: work_next = {dmem[be_word + AW'(3)], dmem[be_word + AW'(2)],
+                                 dmem[be_word + AW'(1)], be_lane_rdata};
             OP_VMAC: begin
                 // 启动拍（IDLE，lane 0）的累加器初值是旧 vd（整个 128bit，
                 // 不能只初始化 lane 0，其余 lane 会残留上一次执行的 work）；
@@ -1091,45 +1117,46 @@ module core_top #(
         id_q_push.addr_word = id_vec_word;
     end
 
-    // v1/v2/v3 是 job scratch：每次 job 覆盖它们，程序不得依赖其跨 job 保值；
-    // v0/v4–v7 不受影响。每行都从 VXOR 开始，acc 不跨行残留；块内偏移由
-    // w_chunk_ptr/x_chunk_ptr 递推，VMAC 保持 acc，最后 VRED 写 y[row_cnt]。
-    // VRED 的 vd/vs2 无用途；队列仍要求字段完整，填 0 防止幽灵编号。
+    // 05 票的生成顺序：四行一组，块在外、行在内。
+    //   组首：每行一条 VXOR 清零自己的 acc（acc 编号 = 3 + 行号）；
+    //   每块：VLE v2 装 x（组内四行复用）→ 每行 VLE v1 装权重块 + VMAC；
+    //   组尾：每行 VRED 把 acc 归约成 32bit 写 y[row_cnt + 行号]。
+    // 相比 01 票的「每块装一次 x」，x 装载从 4 次降到 1 次，这是利用率从
+    // ~44% 再推到 ~72% 的来源（VLE 本身在 05 票里已压到 1 拍）。
     always_comb begin
         fsm_q_push.op        = OP_VXOR;
-        fsm_q_push.vd        = 3'd3;
-        fsm_q_push.vs1       = 3'd3;
-        fsm_q_push.vs2       = 3'd3;
+        fsm_q_push.vd        = 3'd3 + {1'b0, g_row};
+        fsm_q_push.vs1       = 3'd3 + {1'b0, g_row};
+        fsm_q_push.vs2       = 3'd3 + {1'b0, g_row};
         fsm_q_push.addr_word = '0;
         case (gen_step)
-            3'd0: ;  // VXOR v3,v3,v3
-            3'd1: begin  // VLE v1, W
-                fsm_q_push.op        = OP_VLE;
-                fsm_q_push.vd        = 3'd1;
-                fsm_q_push.vs1       = 3'd0;
-                fsm_q_push.vs2       = 3'd0;
-                fsm_q_push.addr_word = w_chunk_ptr;
-            end
-            3'd2: begin  // VLE v2, x
+            PH_LOADX: begin  // VLE v2, x 块
                 fsm_q_push.op        = OP_VLE;
                 fsm_q_push.vd        = 3'd2;
                 fsm_q_push.vs1       = 3'd0;
                 fsm_q_push.vs2       = 3'd0;
                 fsm_q_push.addr_word = x_chunk_ptr;
             end
-            3'd3: begin  // VMAC v3,v1,v2
+            PH_ROWLOAD: begin  // VLE v1, W 块
+                fsm_q_push.op        = OP_VLE;
+                fsm_q_push.vd        = 3'd1;
+                fsm_q_push.vs1       = 3'd0;
+                fsm_q_push.vs2       = 3'd0;
+                fsm_q_push.addr_word = w_chunk_ptr;
+            end
+            PH_MAC: begin  // VMAC acc, v1, v2
                 fsm_q_push.op        = OP_VMAC;
                 fsm_q_push.vs1       = 3'd1;
                 fsm_q_push.vs2       = 3'd2;
             end
-            3'd4: begin  // VRED v3 → y[row_cnt]
+            PH_RED: begin  // VRED acc → y[row_cnt + g_row]
                 fsm_q_push.op        = OP_VRED;
                 fsm_q_push.vd        = 3'd0;
-                fsm_q_push.vs1       = 3'd3;
+                fsm_q_push.vs1       = 3'd3 + {1'b0, g_row};
                 fsm_q_push.vs2       = 3'd0;
-                fsm_q_push.addr_word = desc_out_w + row_cnt;
+                fsm_q_push.addr_word = desc_out_w + row_cnt + AW'(g_row);
             end
-            default: ;  // 正常路径只走 0..4；默认值仅防 latch，不改变发射状态
+            default: ;  // PH_ZERO：用上面的 VXOR 默认值
         endcase
     end
 
@@ -1137,8 +1164,8 @@ module core_top #(
     // 完全退休。正确性来自「队列按序执行 + ROB 按序退休」：后端完成沿写
     // vregs，下一条最早在下一拍启动，读到的已是新值；同拍读旧值的情形被
     // 队列顺序排除。软件向量指令仍由记分板判据挡在发射前，job_active 期间
-    // 它们进不了队列，FSM 是唯一生产者。
-    // 稳态 4 拍/条（后端逐 lane）；剩余天花板是单执行单元本身。
+    // 它们进不了队列，FSM 是唯一生产者。稳态每条微操作 1 拍（VLE，05 票）
+    // 或 4 拍（计算类，逐 lane）；剩余天花板是 lane 串行本身。
     assign fsm_push = (jstate == J_GEN) &&
                       (q_count != 3'd4) && (rob_count != 3'd4);
 
@@ -1395,8 +1422,10 @@ module core_top #(
                     job_active       <= 1'b0;
                     desc_word        <= '0;
                     fcnt             <= 3'd0;
-                    gen_step         <= 3'd0;
+                    gen_step         <= PH_ZERO;
+                    g_row            <= 2'd0;
                     row_cnt          <= '0;
+                    w_grp_ptr        <= '0;
                     w_row_ptr        <= '0;
                     chunk_cnt        <= '0;
                     w_chunk_ptr      <= '0;
@@ -1449,8 +1478,10 @@ module core_top #(
                                 // 行/块循环。每次 FETCH 都从描述符重新初始化所有
                                 // 生成器状态，不依赖复位值，多 job 才不会串状态。
                                 jstate <= (desc_r != 32'd0) ? J_GEN : J_FLAG;
-                                gen_step <= 3'd0;
+                                gen_step <= PH_ZERO;
+                                g_row    <= 2'd0;
                                 row_cnt  <= '0;
+                                w_grp_ptr <= desc_w_w;
                                 w_row_ptr <= desc_w_w;
                                 // K>>2 是块数；FETCH 末沿锁存块数−1，GEN 不再
                                 // 做除法/移位。K>=4 且为 4 的倍数，减 1 不下溢。
@@ -1465,36 +1496,60 @@ module core_top #(
                         J_GEN: begin
                             if (fsm_push) begin
                                 case (gen_step)
-                                    3'd3: begin  // VMAC：末块→VRED，否则下一块
-                                        // acc 跨块保持：块间不回 step0，VXOR 只在
-                                        // 行首执行。输入块指针每块前进 4，行首再复位。
-                                        if (chunk_cnt == chunks_minus1) begin
-                                            gen_step <= 3'd4;
+                                    PH_ZERO: begin
+                                        // 组首：逐行 VXOR 清零，行号满则进块循环。
+                                        if ({1'b0, g_row} == rows_in_grp - 3'd1) begin
+                                            g_row       <= 2'd0;
+                                            gen_step    <= PH_LOADX;
                                         end else begin
-                                            chunk_cnt   <= chunk_cnt + AW'(1);
-                                            w_chunk_ptr <= w_chunk_ptr + AW'(4);
-                                            x_chunk_ptr <= x_chunk_ptr + AW'(4);
-                                            gen_step    <= 3'd1;
+                                            g_row <= g_row + 2'd1;
                                         end
                                     end
-                                    3'd4: begin  // VRED：推进到下一行或结束
-                                        // 比较 R−1 而不是 row_cnt+1==R：最后一行
-                                        // 不会多做一次加法，也不会把回绕误当进位。
-                                        // R 与行步长都按 AW 切片：行步长必须是完整的 K
-                                        // （K=260 截到 8bit 会变成 4，第二行就读错权重行），
-                                        // 这是票 02 的核心判据。
-                                        if (row_cnt == (desc_r[AW-1:0] - AW'(1))) begin
+                                    PH_LOADX: gen_step <= PH_ROWLOAD;
+                                    PH_ROWLOAD: gen_step <= PH_MAC;
+                                    PH_MAC: begin
+                                        if ({1'b0, g_row} != rows_in_grp - 3'd1) begin
+                                            // 同一块换下一行：权重指针 += K（当前块
+                                            // 偏移已含在内），x 指针不动。
+                                            g_row       <= g_row + 2'd1;
+                                            w_row_ptr   <= w_row_ptr + desc_k[AW-1:0];
+                                            w_chunk_ptr <= w_chunk_ptr + desc_k[AW-1:0];
+                                            gen_step    <= PH_ROWLOAD;
+                                        end else if (chunk_cnt == chunks_minus1) begin
+                                            // 末块末行：进组尾归约。
+                                            g_row    <= 2'd0;
+                                            gen_step <= PH_RED;
+                                        end else begin
+                                            // 下一块：回到组首行，两个指针都按块号
+                                            // 重算（<<2 代替乘法器，AW 宽度自然截断）。
+                                            g_row       <= 2'd0;
+                                            chunk_cnt   <= chunk_cnt + AW'(1);
+                                            w_chunk_ptr <= w_grp_ptr +
+                                                           ((chunk_cnt + AW'(1)) << 2);
+                                            x_chunk_ptr <= desc_in_w +
+                                                           ((chunk_cnt + AW'(1)) << 2);
+                                            gen_step    <= PH_LOADX;
+                                        end
+                                    end
+                                    PH_RED: begin
+                                        if ({1'b0, g_row} != rows_in_grp - 3'd1) begin
+                                            g_row <= g_row + 2'd1;
+                                        end else if (desc_r - 32'(row_cnt) <= 32'd4) begin
+                                            // 末组：排空后写 done。
                                             jstate <= J_FLAG;
                                         end else begin
-                                            row_cnt   <= row_cnt + AW'(1);
-                                            w_row_ptr <= w_row_ptr + desc_k[AW-1:0];
-                                            gen_step  <= 3'd0;
-                                            chunk_cnt   <= '0;
-                                            w_chunk_ptr <= w_row_ptr + desc_k[AW-1:0];
+                                            // 下一组：行号 +4，组基址 += 4*K（K<<2）。
+                                            row_cnt   <= row_cnt + AW'(4);
+                                            w_grp_ptr <= w_grp_ptr + AW'(desc_k << 2);
+                                            w_row_ptr <= w_grp_ptr + AW'(desc_k << 2);
+                                            g_row     <= 2'd0;
+                                            chunk_cnt <= '0;
+                                            w_chunk_ptr <= w_grp_ptr + AW'(desc_k << 2);
                                             x_chunk_ptr <= desc_in_w;
+                                            gen_step  <= PH_ZERO;
                                         end
                                     end
-                                    default: gen_step <= gen_step + 3'd1;
+                                    default: jstate <= J_FLAG;
                                 endcase
                             end
                         end
@@ -1512,7 +1567,9 @@ module core_top #(
                 // RUN 推进 lane；lane 3 完成的沿回 IDLE。压 ROB 与弹队列在上述
                 // next 阵列里已于同一沿完成，这里只负责状态与 work 累积。
                 if (bstate == B_IDLE) begin
-                    if (be_start) begin
+                    // 宽装载在启动沿即完成：work_next 已由 ROB 压入带走，
+                    // 不必锁存，也不进 RUN。
+                    if (be_start && !be_wide_load) begin
                         work     <= work_next;
                         lane_cnt <= 2'd1;
                         bstate   <= B_RUN;

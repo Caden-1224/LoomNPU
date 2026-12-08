@@ -1201,3 +1201,25 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - `code-review` 子代理仍因 harness 报错起不来（`Cannot find module '../cache/memory-cache-store'`），改为自审：逐条核对票面契约（只改发射门、s3s 不变、8 档全绿、夹逼不放宽）。
 - **文件哈希**（md5）：`rtl/core_m3.sv` `0a30466db3b4db11590e2b9e445cdc13`、`tb/common.py` `b2ba5ef7cfc4fee651000c81a76fde91`、`tb/test_m3.py` `e3e31aaf1dbfc0495d46ec98704e89fe`、`docs/m3-cycle-observation.md` `d0cfa308e408390ccd29823089316a9a`、`docs/s3-model-cycles.md` `b3559b6e46d5ce4207e9fd5b69ed5375`、`docs/adr/0002-command-stream-execution.md` `57c5e38a7bbca3acbeeb2327186e9511`、`docs/adr/0008-pipelined-job-emission.md` `eb00f19059343560b459f0efad5222e5`、`README.md` `b5ee8b99eb4958dfe778eb4b703c9545`、`README.zh-CN.md` `7303667c52fa40e36b39d5dc1862e72a`、`GLOSSARY.md` `02e1a821e0031bced9a4c7ff130f1104`、`LoomNPU.md` `9535f77dd20fbe7e84facba603287d83`。
 - **文档**：新增 **ADR-0008**（背靠背发射：空位判据、单条在飞、ROB 前递、被否的深流水/多 lane 选项）；ADR-0002 的两处「6 拍/条」标注被取代；`docs/m3-cycle-observation.md` 公式与 8 个 fixture 的 N/推导全部重写；`docs/s3-model-cycles.md`、中英 README、GLOSSARY、`LoomNPU.md` 的数字与「为什么不是 100%」段落同步（4 拍/条，非 MAC 微操作仍占窗口）。
+
+## 2026-12-08 · 性能调优 P05：宽向量装载 + 四行共享 x
+
+- **里程碑**：`.scratch/perf-tuning/issues/05-wide-load-shared-x.md` implemented。`VLE` 从 4 拍改为 1 拍宽装载（一次读 4 字），job 生成器按四行一组生成微操作、组内共享 x 装载，累加器按行分配 `v3..v6`。
+- **重要数据（全部实跑）**：
+  - s3 模型级（同镜像、同基准样本）：`int8_mlp_vector` **39 101 → 17 665** 拍，MAC 利用率 **32.49 % → 71.92 %**；s3s `int8_mlp_scalar` **127 991 不变**，两档比值 **3.273× → 7.245×**。
+  - MNIST 两样本（票 06 产物）：s3 **17 665 / 17 663**，s3s **127 991 / 127 989**。
+  - 拍数构成：`VMAC` 3 176×4 = 12 704、权重装载 3 176×1、x 装载 796×1、`VXOR` 26×4 = 104、`VRED` 26×4 = 104，合计约 16 884 拍；其余约 780 拍是启动、两次提交与轮询/argmax 尾巴。按此构成，窗口的理论上界是 12 704/16 884 ≈ **75.2 %**。
+  - 回归：m0 15、m1a 22、m1b 26、m2s 35、m2 46、m3 **56**、s3 **10**、s3s **9** = **219 全绿**，FAIL=0、SKIP=0；`make -C tb/bare check` 通过（283 项 + 汇总行，输出 284 行 `PASS`）。
+  - m3 定向测试的 N（实跑校准）：`vstart_after_vec` 19 → **16**、`matvec_1x4` 38 → **32**、`matvec_sw_desc` 60 → **54**、`matvec_4x4` 101 → **74**、`matvec_3x4` 80 → **60**、`matvec_2x8` 83 → **57**、`matvec_two_jobs` 69 → **57**、`job_decouple` 98 → **71**、`post_job_vec` 50 → **41**；`empty_job` 13、`job_flush` 8、`job_flush_stall` 9 不变。
+- **实现方法**：
+  - `rtl/core_m3.sv`：`be_wide_load` 声明在模块级（`g_vec`/`g_vec_seq` 是兄弟 generate 作用域，互相看不见）；`be_complete = (be_start && be_wide_load) || (bstate == B_RUN && lane_cnt == 3)`；`VLE` 启动拍直接发 4 个字地址，`pending_vec_mem` 只对多拍微操作计数。`core_m2.sv` 有自己的后端副本，**M2 的 `VLE` 仍是 4 拍**，所以 m2 44/44 与 283 项装载器检查不变。
+  - job FSM 重写为 `PH_ZERO/PH_LOADX/PH_ROWLOAD/PH_MAC/PH_RED` 五相：`PH_LOADX` 每块一次（外循环 `w_grp_ptr`），`PH_ROWLOAD/PH_MAC` 在组内 `g_row` 上行进，`PH_RED` 逐行 `VRED`；`rows_in_grp = min(4, R - grp*4)`；`acc = 3 + g_row`。
+  - 测试：按新时间线逐条重写 `tb/test_m3.py` 的向量/job 用例（24 条），docstring 里写实测完成沿；`tb/hex/README.md` 的 M3 各节同步，M2 各节保持原 N 并加一句「M3 的 VLE 少 3 拍/次」。
+  - 临时工具：`tb/_run.sh`（hex + 预置 + 每拍打印变化的 `x*/v*/d*`）、`tb/_runvec.sh`、`tb/_dbg.py`、`tb/_dbg2.py`、`tb/_dbg3.py`，用完即删（未入库）。
+- **踩坑与修复**：
+  - **契约变化比预期大**：四行一组后累加器是 `v3..v6`，`test_matvec_4x4/3x4/2x8/job_decouple` 原先断言「`v3` = 最后一行部分积」全部失效。改成按行断言 `v3..v6` 的逐 lane 部分积——比原来只查一行更严，也更直白。
+  - **Verilator 把位宽警告当错误**：`desc_k << 2` 与 `g_row` 比较都报 `WIDTH`；改用 `AW'(...)` 与显式补零的比较后干净。`--lint-only -Wall` 基线降到 **4 条**（DECLFILENAME、UNDRIVEN `imem`、`desc_done` 未用、`id_vec_addr` 部分位未用），默认参数与 `-GDMEM_IDX_W=14 -GIMEM_IDX_W=12` 都是 4 条。
+  - **generate 作用域**：`be_wide_load` 最初写在 `g_vec` 里，`g_vec_seq` 里引用不到；提到模块级解决。
+  - **票面估算与实际差 0.9 %**：票面估计 ≤17 500 拍、利用率 ≥72 %，实测 17 665 拍 / 71.92 %（差 165 拍 = 0.08 个百分点）。差距在启动与轮询/argmax 的标量尾巴，不是装载；按 16 884 拍的构成，75.2 % 是这套结构的硬上限，再往上要动后端（装载与计算重叠或多 lane），不在本票范围。
+  - **调试手段**：逐拍打印 `q/rob/pending/vregs/dmem` 校准每个 fixture 的完成沿；`run_until` 只在命中时打日志，所以「看不到 N=」先怀疑用例名或过滤模式，不要直接怀疑 RTL。
+- **文档**：新增 **ADR-0009**（宽装载 + 四行共享 x：动因、`acc` 契约、实测、被否的三个选项）；ADR-0002/0008 的两处 `M = R × (2 + 3K/4)` 标注被取代；`docs/m3-cycle-observation.md` 的 1.3 微操作序列、第 2 节公式（改为结构规则 + 实测表）、12 个 fixture 的 N/推导、第 5 节省拍账（98/106 → 71/79）、地址宽度说明全部重写；`docs/s3-model-cycles.md` 实测表与「为什么不是 100%」按宽装载重算；中英 README 的 MLP 行、比值、利用率与解释同步；GLOSSARY 的里程碑数字更新；`tb/hex/README.md` 的 M3 各节同步。

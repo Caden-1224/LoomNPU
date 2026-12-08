@@ -19,6 +19,7 @@ import cocotb
 from common import bare_word, boot_bare, read_dmem, run_until
 from test_s3 import (CYCLE_CAP, CONV_PREFIX_SCALAR, ISA_PREFIX,  # noqa: F401
                      MLP_PREFIX_SCALAR, _check_int8_conv, _check_int8_mlp,
+                     _check_mnist_mlp,
                      _check_int8_ops, _check_isa_update, OPS_PREFIX_SCALAR,
                      test_bare_boot, test_high_word_not_aliased)
 
@@ -84,6 +85,12 @@ async def test_int8_conv_scalar(dut):
 async def test_int8_mlp_scalar(dut):
     """s3s：同一份推理逻辑链标量 dot，两层原始和与 logits 逐值相同。"""
     await _check_int8_mlp(dut, MLP_PREFIX_SCALAR)
+
+
+@cocotb.test()
+async def test_mnist_mlp_scalar(dut):
+    """s3s：同一份真实 MNIST 模型，两张留出样本只用标量 mul。"""
+    await _check_mnist_mlp(dut, MLP_PREFIX_SCALAR)
 
 
 @cocotb.test()

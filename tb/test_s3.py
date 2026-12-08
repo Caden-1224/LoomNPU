@@ -605,6 +605,95 @@ async def test_int8_mlp_tie_vector(dut):
     await _check_int8_mlp(dut, MLP_PREFIX_VEC, b2_class7=6)
 
 
+# ---------------------------------------------------------------------------
+# 票 06：真实 MNIST 模型与固定留出样本（回归只读导出产物，不重新训练）
+#
+# cocotb 只装两份东西：0205 的程序映像（imem）与「模型数据段 + 当前图像」拼成的
+# dmem。描述符、激活、logits 一律由 core_top 自己算。golden 用整数参考重算，
+# 不调用导出脚本的浮点路径。
+# ---------------------------------------------------------------------------
+MNIST_DMEM = "mnist"          # tb/hex/mnist.dmem.hex：模型参数 + 哨兵
+MNIST_CAP = 400000            # 784×16 两层，实测 N 记在 DEVNOTES
+
+
+def _mnist_json(name):
+    with open(os.path.join(HEX_DIR, name), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _golden_mnist(model, pixels):
+    """独立整数 golden：raw → +bias → ReLU → >>shift → 饱和 → 第二层 → argmax。"""
+    w1, b1, w2, b2 = model["w1"], model["b1"], model["w2"], model["b2"]
+    shift = model["shift"]
+    raw = [sum(pixels[k] * w1[r][k] for k in range(len(pixels))) for r in range(len(w1))]
+    biased = [raw[r] + b1[r] for r in range(len(w1))]
+    hid = [min(127, max(0, v) >> shift) for v in biased]
+    raw2 = [sum(hid[i] * w2[c][i] for i in range(len(hid))) for c in range(len(w2))]
+    logits = [raw2[c] + b2[c] for c in range(len(w2))]
+    best = max(range(len(logits)), key=lambda c: (logits[c], -c))  # 并列取最小类别号
+    return raw, biased, hid, raw2, logits, best
+
+
+async def _check_mnist_mlp(dut, prefix):
+    """两张留出样本逐值对拍：两层累加、隐藏激活、logits、类别与哨兵。"""
+    model = _mnist_json("mnist_model.json")
+    samples = _mnist_json("mnist_samples.json")["samples"]
+    assert len({s["label"] for s in samples}) == 2, "留出样本标签必须互不相同"
+    with open(os.path.join(HEX_DIR, MNIST_DMEM + ".dmem.hex"), encoding="ascii") as f:
+        base = [int(line.strip(), 16) for line in f if line.strip()]
+    sym = _symbols(prefix)
+    assert len(model["w1"][0]) == MLP_IN and len(model["w2"]) == MLP_OUT
+
+    for at, sample in enumerate(samples):
+        pixels = sample["pixels_0to127"]
+        assert len(pixels) == MLP_IN and max(pixels) <= 127
+        raw, biased, hid, raw2, logits, best = _golden_mnist(model, pixels)
+        words = list(base)
+        for k, v in enumerate(pixels):
+            words[sym["mlp_in"] + k] = v
+        # 同一用例内第二次载入不再起时钟：Clock 协程已经在这个用例里跑着了。
+        await boot_bare(dut, prefix, dmem_words=words, start_clock=(at == 0))
+
+        done = lambda: read_dmem(dut, sym["mlp_app_done"]) == 1
+        n, before = await run_until(dut, done, MNIST_CAP)
+        assert before is False, f"{prefix}: 样本 {sample['index']} 第 {n - 1} 拍已置位完成标志"
+        got = read_dmem(dut, sym["mlp_class"])
+        cocotb.log.info(
+            f"{prefix}: 样本 {sample['index']} 真值 {sample['label']} 预测 {got} "
+            f"N={n}（上界 {MNIST_CAP}）")
+
+        expect = {sym["mlp_pre"]: 0xA05E0001}
+        for name, vals in (("mlp_l1_raw", raw), ("mlp_l1_biased", biased),
+                           ("mlp_hidden", hid), ("mlp_l2_raw", raw2),
+                           ("mlp_logits", logits)):
+            for i, v in enumerate(vals):
+                expect[sym[name] + i] = v & 0xFFFFFFFF
+        expect[sym["mlp_class"]] = best
+        expect[sym["mlp_post"]] = 0xA05E0002
+        expect[sym["mlp_post"] + 1] = 0xA05E0003
+        expect[sym["mlp_app_done"]] = 1
+        expect[sym["mlp_app_pad"]] = 0xA05E0004
+        expect[sym["mlp_app_pad"] + 1] = 0xA05E0005
+        check_dmem(dut, expect)
+        # 预测与真值只记录、不当作断言：票面要求「即使不符也如实报告」，RTL 与
+        # golden 的一致性才是判据（上面已经逐值比对）。
+
+        # 输入与模型参数：跑完一字未改。
+        pre = {sym["mlp_in"] + k: v for k, v in enumerate(pixels)}
+        changed = [(w, v, read_dmem(dut, w)) for w, v in pre.items()
+                   if read_dmem(dut, w) != (v & 0xFFFFFFFF)]
+        assert not changed, f"{prefix}: 图像被改写（字, 初值, 现值）：{changed}"
+
+        await run_cycles(dut, 20)
+        check_dmem(dut, expect)
+
+
+@cocotb.test()
+async def test_mnist_mlp_vector(dut):
+    """s3：真实 MNIST 模型，两张固定留出样本走完整 C 推理路径。"""
+    await _check_mnist_mlp(dut, MLP_PREFIX_VEC)
+
+
 @cocotb.test()
 async def test_int8_conv_vector(dut):
     """s3：每个窗口一次描述符 job（VSTART），卷积本身在 C 里。"""

@@ -4,7 +4,7 @@
     "section": ".mlp.cls",
     "start": 69216
   },
-  "dmem_words": 13768,
+  "dmem_words": 13770,
   "elf": "mlp_scalar.elf",
   "entry": 0,
   "full_dmem_words": 16384,

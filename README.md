@@ -8,7 +8,7 @@
 ![RTL](https://img.shields.io/badge/RTL-SystemVerilog-purple?style=flat-square)
 ![Simulation](https://img.shields.io/badge/simulation-Verilator%205.028-orange?style=flat-square)
 ![Verification](https://img.shields.io/badge/verification-cocotb%201.9.2-green?style=flat-square)
-![Tests](https://img.shields.io/badge/tests-217%20passed-brightgreen?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-219%20passed-brightgreen?style=flat-square)
 ![Milestone](https://img.shields.io/badge/milestone-M3%20%2B%20tier%202%20complete-success?style=flat-square)
 
 LoomNPU is a compact, cycle-accurate RTL implementation of a RISC-V scalar core and a decoupled vector accelerator. The project is organized as a sequence of independently verifiable milestones:
@@ -51,7 +51,7 @@ The microarchitecture draws on the dispatch/execute separation and queue-based d
 | **s3** | Bare-metal C boot from `core_m3.sv` (16 KiB / 64 KiB, extended scalar ISA) | Complete | 2/2 tests |
 | **s3s** | Bare-metal boot with vectors and job controller stripped | Complete | 3/3 tests |
 
-All eight configurations build and pass independently with no skips. The full regression contains **213 tests** (200 scalar/vector/command-stream tests plus 13 bare-metal tests); the bare-metal image loader additionally runs 154 standalone checks.
+All eight configurations build and pass independently with no skips. The full regression contains **219 tests** (200 scalar/vector/command-stream tests plus 19 bare-metal tests); the bare-metal image loader additionally runs 283 standalone checks.
 
 ## Architecture
 
@@ -267,6 +267,23 @@ Result layout (`tb/bare/mlp.ld`, fixed for tickets 06 and 07): input 64..847, `w
 
 Ticket 05 needed three fixed-point instructions the core did not decode yet — `xori` (the branchless ReLU's `not`), `srai` and `sra` (the quantized right shift). They are added behind `EXT_ISA` like the ticket-03 ones and covered by the directed assembly fixture.
 
+### Real MNIST model on both tiers (tier 3)
+
+`tb/bare/mnist_export.py` trains a `784 -> 16 -> 10` ReLU MLP in numpy (seed 20261208, 12 epochs, batch 128, Adam, lr 0.001), quantizes it, and writes two committed artifacts: `tb/hex/mnist_model.json` (the whole model as arrays plus scales, shift, provenance and environment) and `tb/hex/mnist.dmem.hex` (the same parameters placed at the addresses `mlp_probe.c` already uses, image area zeroed). The dataset is deliberately not in the repo: `make -C tb/bare mnist MNIST_DIR=...` regenerates both files bit-for-bit, and the regression only reads them — it never downloads, trains or re-exports. A second export into a temp directory reproduces both md5s exactly (`mnist_model.json` `97ff62c5…`, `mnist.dmem.hex` `95801768…`).
+
+Quantization: symmetric int8 per layer (`s1 = 0.004834512`, `s2 = 0.013150207`; round-to-nearest, clamp to -127..127, no -128), biases as int32 at the layer's input scale, hidden activations rescaled by `2^-12` (hidden scale 19.802). Target and host reference (`_golden_mnist` in `tb/test_s3.py`) implement the same integer formula. Nothing is left on the host: the pixels are loaded into dmem as int8 values, and the class index, post sentinel and done word are target writes, checked word by word together with all 16 hidden activations, both raw layers and the 10 logits, then 20 quiet cycles.
+
+Accuracy is reported, not gated: float **95.43 %** and int8 **94.83 %** on the 10 000-image test set (host reference — this is not an RTL accuracy claim). Two held-out samples are registered before training in `tb/hex/mnist_samples.json` (t10k index 0, label 7, md5 `1081cd36…`; index 1, label 2, md5 `106efcb2…`); ticket 07 pins one of them.
+
+| Tier | Samples (label -> predicted) | Cycles (sample 0 / sample 1) |
+| --- | --- | ---: |
+| s3s | 7 -> 7, 2 -> 2 | **N = 127991 / 127989** |
+| s3 | 7 -> 7, 2 -> 2 | **N = 58257 / 58255** |
+
+The test asserts the predicted class only as a recorded observation, not as a pass criterion: the pass criterion is that the target's every word equals the host golden (so a mis-prediction would still be reported truthfully). Sample 0's logits are `[487, -2842, 1241, 1851, -1342, 729, -2278, 2786, 970, 650]`.
+
+This section exposed a loader bug worth naming: the dmem image used to end at the last non-zero word, so a parameter table whose final entries are zeros fell outside the image and kept whatever the previous test had left in dmem. `tb/bare/elf2img.py` now cuts at the end of the last loaded section instead (BSS and stack still stay out), which took the MLP images from 13 768 to 13 770 words.
+
 ### Parameterized-tier dot-product comparison
 
 The same 16-element int32 dot-product kernel runs in m2s and m2 with identical input data and the same result address. Both produce **816** at `dmem[32]`.
@@ -361,7 +378,7 @@ The bare-metal toolchain is separate from the simulator:
 
 ```bash
 make -C tb/bare all     # cross-compile the probe and emit tb/hex/bare_probe.*.hex
-make -C tb/bare check   # 259 loader checks: ELF facts, reject fixtures, image drift
+make -C tb/bare check   # 283 loader checks: ELF facts, reject fixtures, image drift
 ```
 
 Each configuration uses an isolated `sim_build/<core>` directory, preventing stale Verilator binaries from contaminating cross-configuration comparisons.

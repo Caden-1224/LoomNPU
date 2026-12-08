@@ -15,6 +15,7 @@
      是提交的那份映像」这句话就不成立。
 """
 
+import json
 import os
 import re
 import subprocess
@@ -333,7 +334,7 @@ def check_mlp_images():
             check(f"[{tier}] 结果区除 pre 哨兵外没有预置值", not baked, f"{baked}")
             check(f"[{tier}] pre 哨兵 = 0xA05E0001",
                   dmem[MLP_WORDS["mlp_pre"][0]] == 0xA05E0001)
-            check(f"[{tier}] dmem 13768 字", len(dmem) == 13768, f"{len(dmem)}")
+            check(f"[{tier}] dmem 13770 字", len(dmem) == 13770, f"{len(dmem)}")
             check(f"[{tier}] imem 整块 4096 字", len(imem) == meta["full_imem_words"],
                   f"{len(imem)}")
 
@@ -352,6 +353,77 @@ def check_mlp_images():
                 committed = [int(l, 16) for l in open(MLP[tier] + sfx)]
                 check(f"[{tier}] 提交的 bare_mlp_{tier}{sfx} 与重编一致",
                       committed == fresh, f"{len(committed)} vs {len(fresh)} 字")
+
+
+MNIST = os.path.join(HEX, "mnist")
+
+
+def check_mnist_images():
+    """票 06：导出的真实模型数据段与两张留出样本（回归只读，不重训）。"""
+    print("== 正向：mnist.dmem.hex（真实 MNIST 模型，05 的同一套布局）")
+    model = json.load(open(os.path.join(HEX, "mnist_model.json"), encoding="utf-8"))
+    samples = json.load(open(os.path.join(HEX, "mnist_samples.json"), encoding="utf-8"))
+    base_meta = json.load(open(MLP["s3s"] + ".json", encoding="utf-8"))
+    dmem = [int(l, 16) for l in open(MNIST + ".dmem.hex")]
+    base = [int(l, 16) for l in open(MLP["s3s"] + ".dmem.hex")]
+    sym = {k: (v - 0x10000) // 4 for k, v in base_meta["symbols"].items()}
+
+    check("镜像与 05 同长（13770 字，参数区恰好到 b2 末字）",
+          len(dmem) == len(base) == 13770, f"{len(dmem)} vs {len(base)}")
+    check("形状 784 → 16 → 10",
+          model["shape"] == {"in": 784, "hidden": 16, "out": 10}, f"{model['shape']}")
+    check("两条尺度都为正、shift 在 0…31",
+          model["s1"] > 0 and model["s2"] > 0 and 0 <= model["shift"] <= 31,
+          f"s1={model['s1']} s2={model['s2']} shift={model['shift']}")
+    span = {"mlp_w1": 16 * 784, "mlp_b1": 16, "mlp_shift": 16,
+            "mlp_w2": 10 * 16, "mlp_b2": 10}
+    for name, n in span.items():
+        check(f"{name} 在字 {sym[name]}（{n} 字）", sym[name] + n <= len(dmem))
+
+    want = {}
+    for name in span:
+        want[name] = (sym[name], span[name])
+    flat = {"mlp_w1": model["w1"], "mlp_w2": model["w2"]}
+    rows = {"mlp_b1": model["b1"], "mlp_b2": model["b2"]}
+    for name, (at, n) in want.items():
+        if name in flat:
+            vals = [v for row in flat[name] for v in row]
+        elif name == "mlp_shift":
+            vals = [model["shift"]] * n
+        else:
+            vals = rows[name]
+        check(f"{name} 与 mnist_model.json 逐字一致（{n} 字）",
+              [dmem[at + i] for i in range(n)] == [v & 0xFFFFFFFF for v in vals])
+    check("第一层权重在 int8 对称范围内（−127…127，不用 −128）",
+          all(-127 <= v <= 127 for row in model["w1"] for v in row))
+    check("第二层同样在范围内", all(-127 <= v <= 127 for row in model["w2"] for v in row))
+
+    # 参数区与图像区之外，与 05 的夹具镜像一字不差：程序数据与哨兵未被导出改名
+    # 或搬家（图像区不同是预期的：夹具的 7/3 换成 0，样本在 cocotb 里才铺）。
+    inp0 = sym["mlp_in"]
+    free = [(at, n) for at, n in want.values()] + [(inp0, 784)]
+    outside = [(i, base[i], dmem[i]) for i in range(len(dmem))
+               if not any(at <= i < at + n for at, n in free) and base[i] != dmem[i]]
+    check("参数区与图像区之外与 bare_mlp_s3s 一字不差", not outside, f"{outside[:4]}")
+    # 图像区不被烘焙：两张样本在 cocotb 里才铺进去。
+    inp = sym["mlp_in"]
+    check("输入区在镜像里是 0（图像由 cocotb 装载）",
+          all(dmem[inp + i] == 0 for i in range(784)))
+
+    ss = samples["samples"]
+    check("至少两张留出样本、标签互不相同",
+          len(ss) >= 2 and len({x["label"] for x in ss}) >= 2,
+          f"{[(x['index'], x['label']) for x in ss]}")
+    for x in ss:
+        px = x["pixels_0to127"]
+        check(f"样本 {x['index']} 是 784 个 0…127 的像素",
+              len(px) == 784 and min(px) >= 0 and max(px) <= 127,
+              f"{len(px)} {min(px)} {max(px)}")
+        check(f"样本 {x['index']} 记了真值与索引", 0 <= x["index"] < 10000 and 0 <= x["label"] <= 9)
+    for x in model["held_out"]:
+        check(f"导出记录里的样本 {x['index']} 与样本文件一致",
+              x["pixels_u8_md5"] == next(y["pixels_u8_md5"] for y in ss
+                                         if y["index"] == x["index"]))
 
 
 def check_isa_image():
@@ -439,6 +511,7 @@ def main():
     check_ops_images()
     check_conv_images()
     check_mlp_images()
+    check_mnist_images()
     check_isa_image()
 
     print()

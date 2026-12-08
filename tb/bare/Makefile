@@ -33,6 +33,11 @@ OUT_OPS_S3S := ../hex/bare_ops_s3s
 OUT_OPS_S3  := ../hex/bare_ops_s3
 # 票 03 定向验收：票 03 补的 andi/slli/bge 的语义与依赖（纯汇编，无 C 启动）。
 OUT_ISA     := ../hex/bare_isa
+# 票 06：真实 MNIST 模型导出（训练要用数据集，回归只读产物）。
+# 数据集不放仓库：下载 MNIST 原始 idx.gz 到任意目录，然后
+#   make -C tb/bare mnist MNIST_DIR=/path/to/idx
+# 产物就是 tb/hex/mnist_model.json + mnist.dmem.hex，已提交，回归不重训。
+MNIST_DIR ?=
 # 票 04：同一份卷积核链两份 dot 实现（s3s 标量 / s3 描述符），布局见 conv.ld。
 OUT_CONV_S3S := ../hex/bare_conv_s3s
 OUT_CONV_S3  := ../hex/bare_conv_s3
@@ -47,7 +52,7 @@ OUT_MLP_S3  := ../hex/bare_mlp_s3
 #   reject_custom  —— .word 发一个 funct3=101 的自定义操作，模拟「编码猜错」。
 REJECTS := reject_range.elf reject_div.elf reject_compact.elf reject_custom.elf
 
-.PHONY: all check dump clean
+.PHONY: all check dump clean mnist
 
 all: $(OUT).json $(OUT_JOB).json $(OUT_OPS_S3S).json $(OUT_OPS_S3).json \
      $(OUT_ISA).json $(OUT_CONV_S3S).json $(OUT_CONV_S3).json \
@@ -127,6 +132,10 @@ $(OUT_MLP_S3).json: mlp_vec.elf elf2img.py
 
 check: all
 	$(PYTHON) test_loader.py
+
+mnist: $(OUT_MLP_S3S).json
+	@test -n "$(MNIST_DIR)" || { echo "需要 MNIST_DIR=<idx.gz 所在目录>" >&2; exit 2; }
+	$(PYTHON) mnist_export.py --data-dir $(MNIST_DIR) --base-dmem $(OUT_MLP_S3S).dmem.hex
 
 dump: probe.elf
 	$(OBJDUMP) -d -M no-aliases $<

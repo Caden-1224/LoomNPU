@@ -230,6 +230,7 @@ def build(elf, out_prefix, tmp="/tmp/elf2img.bin"):
 
     imem = bytearray(IMEM_BYTES)
     dmem = bytearray(DMEM_BYTES)
+    dmem_end = DMEM_BASE
     bss = None
     for s in sections(elf):
         if "A" not in s["flags"] or s["size"] == 0:
@@ -242,14 +243,17 @@ def build(elf, out_prefix, tmp="/tmp/elf2img.bin"):
         img = imem if base == IMEM_BASE else dmem
         off = s["addr"] - base
         img[off:off + s["size"]] = raw
+        if base == DMEM_BASE:
+            dmem_end = max(dmem_end, s["addr"] + s["size"])
 
     def words(buf):
         return [int.from_bytes(buf[i:i + 4], "little") for i in range(0, len(buf), 4)]
 
     imem_w = words(imem)
-    dmem_w = words(dmem)
-    while dmem_w and dmem_w[-1] == 0:            # 尾部空洞不落盘：镜像只到最后一个非零字
-        dmem_w.pop()
+    # 边界取最后一个已装载 section 的末尾，而不是「最后一个非零字」：参数表里
+    # 若最后一项恰好是 0，那一格也得进镜像——否则载入后留下的是 dmem 旧内容
+    # （跨用例仿真时就是上一个用例的残留）。BSS / 栈仍不落盘。
+    dmem_w = words(dmem)[:(dmem_end - DMEM_BASE + 3) // 4]
 
     os.makedirs(os.path.dirname(out_prefix) or ".", exist_ok=True)
     for suffix, ws in ((".imem.hex", imem_w), (".dmem.hex", dmem_w)):

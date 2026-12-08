@@ -113,20 +113,25 @@ def _read_words(path):
         return [int(line.strip(), 16) for line in f if line.strip()]
 
 
-def load_bare(dut, prefix="bare_probe"):
+def load_bare(dut, prefix="bare_probe", dmem_words=None):
     """把裸机镜像的两份 hex 分别写进 imem / dmem，长度由镜像决定。
 
     与 load_hex 的差别只有长度：裸机 imem 是整块 4096 字（elf2img 落满整片
     指令存储），dmem 只到最后一条非零字。载入器只写镜像里的字——BSS 与栈一概
     不碰，清零与建栈是启动代码的职责，票 01 要证明的正是这件事。
+
+    dmem_words 给定时用它代替镜像文件：票 06 要把导出的模型数据段和当前样本
+    拼成一份 dmem（规则仍是「只装载映像和图像」，不注入结果）。
     """
     for i, word in enumerate(_read_words(os.path.join(HEX_DIR, prefix + ".imem.hex"))):
         dut.imem[i].value = word
-    for i, word in enumerate(_read_words(os.path.join(HEX_DIR, prefix + ".dmem.hex"))):
+    words = (dmem_words if dmem_words is not None
+             else _read_words(os.path.join(HEX_DIR, prefix + ".dmem.hex")))
+    for i, word in enumerate(words):
         dut.dmem[i].value = word
 
 
-async def boot_bare(dut, prefix="bare_probe", seed=None, start_clock=True):
+async def boot_bare(dut, prefix="bare_probe", seed=None, start_clock=True, dmem_words=None):
     """裸机档开场：起时钟、载入两份镜像、写预置字（BSS 垃圾 / 哨兵）、复位。
 
     seed 的键是 dmem 字索引；写在这里而不是测试里，只因为顺序必须早于复位。
@@ -138,7 +143,7 @@ async def boot_bare(dut, prefix="bare_probe", seed=None, start_clock=True):
     # 复载时仿真已在推进：写信号必须落在可写相位，否则报
     # "scheduled during a read-only sync phase"（载入、seed、复位都算写）。
     await ReadWrite()
-    load_bare(dut, prefix)
+    load_bare(dut, prefix, dmem_words)
     for index, value in (seed or {}).items():
         dut.dmem[index].value = value
     await do_reset(dut)

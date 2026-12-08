@@ -1134,3 +1134,29 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - 测试里符号名写错两处：`sym['mlp_cls']`（实际 `mlp_class`）、`("mlp_hid", hid)`（实际 `mlp_hidden`）——首跑 `KeyError` 暴露；装载器里 `w1_w + 1` 应是 `w1_w + 784`（行 1 首项），也是首次 FAIL 抓出来的。
 - **文件哈希**（md5）：`rtl/core_m3.sv` `48237d2f12bffb6ef28fa51a73e4e0d3`、`tb/bare/mlp.ld` `2d72000a3404f0ec574c6a05221c3b58`、`tb/bare/mlp_probe.c` `8f3a66a9267d615a467397279b5b8702`、`tb/bare/mlp_scalar.elf` `c0ec1d685eedfd660aefa89111c5b6e4`、`tb/bare/mlp_vec.elf` `f8bd57b0838f8a2734c8e4f98ffab51d`、`tb/hex/bare_mlp_s3s.imem.hex` `a3d21a630b3fd76d38744d95421fb7fc`、`tb/hex/bare_mlp_s3.imem.hex` `278f0ce996130baaa7124a3d28ba5174`、`tb/hex/bare_mlp_s3{s,}.dmem.hex` `044e1c8e357010fc77fb624f7189be8a`、`tb/hex/bare_mlp_s3s.json` `cff9c39e20aa8852676778d520d6665a`、`tb/hex/bare_mlp_s3.json` `c46893f4170d1630752c4249c58cafed`、`tb/bare/Makefile` `2ba1a37e973883b34ec90bbafe2aab1d`、`tb/bare/test_loader.py` `aeae6a6227bffc2dd666371855d93383`、`tb/test_s3.py` `089fb970f4be18553e2c8ac4765e5f9f`、`tb/test_s3s.py` `529b88bd6528d9c68e58dd4e0676a34d`、`tb/bare/isa_probe.S` `39bdba884bf7545be6888f3f5f693801`、`tb/hex/bare_isa.imem.hex` `cf28b1b936ddde7a70ee5bb8503aa88e`、`tb/bare/elf2img.py` `d88192d10fcdc3f7b78bb8b1280c5395`。
 - **文档**：README / README.zh-CN 增「int8 MLP inference / int8 量化 MLP 推理」小节（N=58257/127991、布局、四条变异、三条新指令），回归计数 213 → 217、装载器 154 → 259；ADR-0006 补票 05 的 `xori/srai/sra` 与「`blt` 被审计拦下」的实证；ADR-0004 的 `EXT_ISA` 清单补全；`GLOSSARY.md` 增「量化推理契约」「隐藏激活」「Logits / 并列取最小类别」三条。
+
+## 2026-12-08 · 票 06 真实 MNIST 训练导出与双档部署（s3 / s3s）
+
+- **里程碑**：`.scratch/s3-bare-metal-stack/issues/06-train-export-deploy-mnist.md`。numpy-only 训练 + 导出 `tb/bare/mnist_export.py`；回归在 `tb/test_s3.py`（新增 `_golden_mnist` / `_check_mnist_mlp` / `test_mnist_mlp_vector`，`MNIST_DMEM`、`MNIST_CAP=400000`）与 `tb/test_s3s.py`（`test_mnist_mlp_scalar`）里；`tb/common.py` 的 `load_bare` / `boot_bare` 增加 `dmem_words=`。
+- **实跑数据**（WSL Ubuntu 22.04；riscv64-linux-gnu-gcc 11.4.0、Verilator 5.028、cocotb 1.9.2、Python 3.10.12、**numpy 2.2.6**）：
+  - 训练：seed **20261208**、12 轮、batch 128、Adam、lr 0.001；float t10k **0.9543**、int8 **0.9483**（宿主参考，非 RTL 准确率）。`s1 = 0.004834512248635292`、`s2 = 0.01315020676702261`、`shift = 12`（16 个神经元同值）、`hidden_scale = 19.802162170410156`、`b2 = [0,0,0,-2,0,1,0,1,-1,-1]`。
+  - 留出样本（`.scratch/pick_samples.py` → `tb/hex/mnist_samples.json`）：t10k 第 0 张真值 7（像素 md5 `1081cd3611ed4bea23c5769d20d414e5`）、第 1 张真值 2（md5 `106efcb2e4be1a5922ada523b9e6efb2`）。数据集（不入库）md5：train-images `f68b3c2d…`、train-labels `d53e105e…`、t10k-images `9fb629c4…`、t10k-labels `ec29112d…`。
+  - 现网推理：**s3 样本 0 N=58257 / 样本 1 N=58255**（均预测 7 / 2，上界 400000）；**s3s N=127991 / 127989**。样本 0 logits `[487,-2842,1241,1851,-1342,729,-2278,2786,970,650]`（类别 7）；样本 1 `[2405,3178,4996,4103,-4935,3646,1829,-3428,2765,-2142]`（类别 2）。
+  - 全扫 8 档：**m0 15 / m1a 22 / m1b 26 / m2 46 / m2s 35 / m3 56 / s3 10 / s3s 9 = 219**，FAIL=0、SKIP=0；m3 仿真时间仍 **18380.06 ns**（RTL 未改）。
+  - `make -C tb/bare check` → **283** 项装载器用例全 PASS（票 05 的 259 + 票 06 的 24，其中 MLP 镜像长度 13768→13770 占两处断言改动）。
+  - 导出可复现：同一条命令再导出到 `/tmp/reexport`，`mnist_model.json` md5 **97ff62c5…**、`mnist.dmem.hex` md5 **95801768…** 与仓库产物逐字节相同。`make -C tb/bare mnist MNIST_DIR=/tmp/mnist` 与直接跑脚本同结果。
+- **映像位形**：模型数据仍摆在票 05 钉死的地址上（`mlp_w1` 1024..13567（16×784）、`mlp_b1` 13568、`mlp_shift` 13584、`mlp_w2` 13600、`mlp_b2` 13760），图像区 64..847；`imem` 与票 05 完全相同（`bare_mlp_s3s.imem.hex` md5 `a3d21a63…` 未变），dmem 镜像 **13770** 字（md5 `2b2e8fed…`，两档相同）。
+- **实现方法**：
+  - 导出只做三件事：把五个参数数组写到符号位、把 784 字图像区清零、写一份含来源/环境/held_out 的 json；参数地址从 `bare_mlp_s3s.json` 的符号表取，不手抄。
+  - 测试侧「模型数据段 + 当前图像」拼接：`load_bare` 先按镜像写 `dmem_words=13770`，再把当前样本的 784 个像素覆盖进 `sym["mlp_in"]+k`，然后才启动；`_golden_mnist` 在宿主用同一整数公式算 golden（含 `best = max(range(10), key=lambda c: (logits[c], -c))` 的并列规则），逐字比对 16 个隐藏激活、两层 raw、10 个 logits、类别、哨兵、done 与 app_pad，再空跑 20 拍。
+  - 预测类别只记录不设门槛（票面要求），失败只可能来自「目标值与宿主 golden 不一致」。
+  - `tb/bare/Makefile` 增 `mnist` 目标（`MNIST_DIR ?=`，缺参直接 exit 2）。
+- **踩坑与修复**：
+  - **elf2img 镜像边界 bug（真 bug）**：旧实现把 dmem 镜像裁到「最后一条非零字」，票 05 的 b2 最后非零字正好是 `b2[7]`，于是 `b2[8]/b2[9]` 不在镜像里。MNIST 用例先跑把 `b2[8] = -1` 写进字 13768，随后的并列用例（期望 0）读到残留 → `AssertionError: dmem[918]=0xffffffff, want 0x00000000`，且只在这一新用例加入后才复现。修法：镜像边界改为「最后一个已装载（非 NOBITS）section 的末尾」，MLP 镜像 13768 → 13770 字，`test_loader.py` 的断言同步改。
+  - 导出脚本的符号文件名是 `base.replace(".dmem.hex", ".json")`；按 `.dmem.json` 找会 `FileNotFoundError`。
+  - `--base-dmem` 默认从 out-dir 找，导出到别的目录时必须显式传仓库里的夹具镜像路径。
+  - `tb/test_loader.py` 忘了 `import json` → `NameError`；补上后通过。
+  - 新用例第一次跑通前还遇到「图像区在镜像里是 0」这条断言失败：导出时只覆盖了参数区，票 05 夹具的输入 `7 / 3` 还留在镜像里——导出显式清零图像区后通过，装载器同时断言「图像区全 0」与「参数区与图像区之外与 `bare_mlp_s3s` 一字不差」。
+  - 差点误修「假乱码」：`json` 里的中文 note 在 Windows 控制台显示成 `ԭʼ�ļ�`，我一度按乱码去改源码；核对码点（`U+539F U+59CB` = 原始）后确认真身是好的，改动是空操作、产物 md5 未变。教训：控制台码页造出的乱码 ≠ 文件损坏，判据是码点或 `*_md5`。
+- **文件哈希**（md5）：`tb/bare/mnist_export.py` `5c75219973d02783988e1e948410e523`、`tb/bare/elf2img.py` `27acb3064d40aba7ade7d584078cf7d8`、`tb/test_s3.py` `7a874b94bbded92730c6c40fbcc342b7`、`tb/test_s3s.py` `a132f973590984546f3aa0318e5ea961`、`tb/common.py` `54e42591f96773e2d0bff75fa5071047`、`tb/bare/test_loader.py` `dbc7b51c9c7d0e91c2304f6c0d2033e9`、`tb/bare/Makefile` `78a1d56ae52fc70088aee6c9d5461133`、`tb/hex/mnist_model.json` `97ff62c5413c50cbf5e2a7d8689e6af2`、`tb/hex/mnist.dmem.hex` `958017684a5e45ef36cf620a83b9becc`、`tb/hex/mnist_samples.json` `6f83cd8caa2b3616b651ffbaa680c908`、`tb/hex/bare_mlp_s3s.dmem.hex` = `tb/hex/bare_mlp_s3.dmem.hex` `2b2e8fed2ef45772be251a206e58b42c`。
+- **文档**：README / README.zh-CN 增「Real MNIST model on both tiers / 真实 MNIST 模型双档推理」小节（准确率、样本登记、N 表、镜像边界 bug），回归计数 217 → 219、装载器 259 → 283；新增 **ADR-0007**（模型以数据形态部署、导出离线入库、图像载入在宿主、镜像边界定义）；`GLOSSARY.md` 增「留出样本」「镜像边界」与档位三里程碑。

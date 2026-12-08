@@ -188,7 +188,7 @@ Cycle-count ratio **182 / 92 ≈ 1.98×**, from fewer dynamic instructions and d
 | C submits and reuses descriptors | — | 1 688 cycles | Software clears `done`, second job at word ≥300 |
 | int8 dot + matvec, 3 shapes | 370 | 316 | Results match a reference element by element |
 | int8 2-D convolution (3×4 × 2×3) | 804 | 758 | Output `[[4,3],[20,4]]`, window buffer audited |
-| Quantized MLP `784 → 16 → 10` | 127 991 | **17 665** | Logits and class match, word by word |
+| Quantized MLP `784 → 16 → 10` | 127 991 | **14 489** | Logits and class match, word by word |
 
 ### Model-level cycles on one fixed sample
 
@@ -197,11 +197,11 @@ One pre-registered sample (t10k index 0, label 7, pixels md5 `1081cd36…`) runs
 | Tier | Cycles | Ratio |
 | --- | ---: | ---: |
 | s3s | **127 991** | 1× |
-| s3 | **17 665** | **7.245×** |
+| s3 | **14 489** | **8.83×** |
 
-With `784×16 + 16×10 = 12 704` effective MACs, the command-stream tier's model-level MAC utilization is `12 704 / (17 665 × 1 MAC/cycle)` = **71.92 %** — over the whole window, one MAC per cycle through one lane path, no lane parallelism and no bias/padding/reduction in the numerator. Wide `VLE` (one instruction, four words, one cycle) plus a shared x load per four-row group is what moved this from 32.49 %; the remaining cost is the per-row weight load.
+With `784×16 + 16×10 = 12 704` effective MACs, the command-stream tier's model-level MAC utilization is `12 704 / (14 489 × 1 MAC/cycle)` = **87.7 %** — over the whole window, one MAC per cycle through one lane path, no lane parallelism and no bias/padding/reduction in the numerator. Wide `VLE` (one instruction, four words, one cycle), a shared x load per four-row group, and folding the per-row weight load into `VLDMAC` are what moved this from 32.49 %; what remains is x loading, zeroing and reduction.
 
-Why not 100 %: the window is bounded by micro-operation spacing, not MAC throughput. A 4-element chunk takes three micro-operations (`VLE W`, `VLE x`, `VMAC`), and the measured cadence is one micro-op every 4 cycles (four lanes, one per cycle). 12 704 MACs are 3 176 chunks (9 528 compute micro-ops) plus per-row `VXOR`/`VRED`, startup and polling — about 9 580 micro-ops × 4 cycles. The non-MAC ops in that stream are why even a bubble-free issue stream stops well short of 100 %. Fixed artifact ids, quantization, word layout and reproduction commands are in the [tier-3 model cycles](docs/s3-model-cycles.md) page.
+Why not 100 %: the window is bounded by non-MAC micro-operations, not MAC throughput. `VLDMAC` takes 4 cycles (the l-th cycle reads the l-th weight and accumulates lane l), `VLE x` takes 1, `VRED`/`VXOR` take 4 each; the 12 704 MACs are 3 176 `VLDMAC` ops (12 704 cycles) plus 796 x loads, 26 `VXOR` and 26 `VRED` (208 cycles) and about 781 cycles of startup, submit and polling. That caps the window at `12 704 / 13 708 ≈ 92.7 %` before startup, and measures at 87.7 %. Fixed artifact ids, quantization, word layout and reproduction commands are in the [tier-3 model cycles](docs/s3-model-cycles.md) page.
 
 ## Quick start
 

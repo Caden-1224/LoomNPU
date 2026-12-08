@@ -212,6 +212,9 @@ module core_top #(
     localparam logic [2:0] OP_VMAC = 3'd2;
     localparam logic [2:0] OP_VXOR = 3'd3;
     localparam logic [2:0] OP_VRED = 3'd4;
+    // 06 票：装载+乘加融合，只由 job FSM 生成（没有 ISA 编码）。4 拍里每拍
+    // 读一个字、直接乘进 acc 的对应 lane，权重不再单独占一拍装载。
+    localparam logic [2:0] OP_VLDMAC = 3'd5;
 
     typedef struct packed {
         logic [2:0] op;        // 向量队列操作码；指令来自 funct3，VRED 仅内部使用
@@ -285,11 +288,10 @@ module core_top #(
     logic [2:0]  gen_step;  // 生成阶段，见 PH_* 局部参数
     // 05 票：四行一组共享一次 x 装载。组内四行各自持有一个 acc（v3..v6），
     // 块循环在外、行循环在内，同一块的 x 只装一次。
-    localparam logic [2:0] PH_ZERO    = 3'd0,  // 组首逐行 VXOR 清零 acc
-                           PH_LOADX   = 3'd1,  // VLE v2, x 块（四行共用）
-                           PH_ROWLOAD  = 3'd2,  // VLE v1, 当前行权重块
-                           PH_MAC     = 3'd3,  // VMAC acc, v1, v2
-                           PH_RED     = 3'd4;  // 组尾逐行 VRED 写 y
+    localparam logic [2:0] PH_ZERO  = 3'd0,  // 组首逐行 VXOR 清零 acc
+                           PH_LOADX = 3'd1,  // VLE v2, x 块（四行共用）
+                           PH_MAC   = 3'd2,  // VLDMAC acc, W 块, v2
+                           PH_RED   = 3'd3;  // 组尾逐行 VRED 写 y
     logic [1:0]  g_row;      // 组内行号 0..3
     // 行主序下 W[r][0] 的地址可递推为 w_base + r*K；只做 +=K，不建乘法器。
     // row_cnt 是组首行号（0/4/8/…），同时是 y 的行偏移；w_grp_ptr 是组首行的
@@ -1006,7 +1008,7 @@ module core_top #(
         !(id_ex.valid && (id_ex.mem_read || id_ex.mem_write)) &&
         !(ex_mem.valid && (ex_mem.mem_read || ex_mem.mem_write));
     assign be_head_is_mem = (q[0].op == OP_VLE) || (q[0].op == OP_VSE) ||
-                            (q[0].op == OP_VRED);
+                            (q[0].op == OP_VRED) || (q[0].op == OP_VLDMAC);
     // 纯计算向量指令（04 票的 VMAC/VXOR）不受 barrier 约束。
     assign be_gate_open = !be_head_is_mem || mem_gate_open;
 
@@ -1055,7 +1057,8 @@ module core_top #(
     // 让 SV 的宽度扩展规则没有发挥空间。
     // ponytail: 每 lane 一拍一次乘加、结果截到 32bit；升级路径是 int8 打包
     // 乘加或多 lane 并行（M3/档位二），M2 不做。
-    assign be_mul_a = be_vs1_val[32 * be_lane +: 32];
+    assign be_mul_a = (q[0].op == OP_VLDMAC) ?
+                      be_lane_rdata : be_vs1_val[32 * be_lane +: 32];
     assign be_mul_b = be_vs2_val[32 * be_lane +: 32];
     assign be_mul_prod = be_mul_a * be_mul_b;
 
@@ -1069,7 +1072,7 @@ module core_top #(
             // 结果整体写进 work_next（宽装载不经过 lane 循环）。
             OP_VLE: work_next = {dmem[be_word + AW'(3)], dmem[be_word + AW'(2)],
                                  dmem[be_word + AW'(1)], be_lane_rdata};
-            OP_VMAC: begin
+            OP_VMAC, OP_VLDMAC: begin
                 // 启动拍（IDLE，lane 0）的累加器初值是旧 vd（整个 128bit，
                 // 不能只初始化 lane 0，其余 lane 会残留上一次执行的 work）；
                 // 之后各 lane 的初值是本指令已累加好的 work 槽位。
@@ -1137,17 +1140,11 @@ module core_top #(
                 fsm_q_push.vs2       = 3'd0;
                 fsm_q_push.addr_word = x_chunk_ptr;
             end
-            PH_ROWLOAD: begin  // VLE v1, W 块
-                fsm_q_push.op        = OP_VLE;
-                fsm_q_push.vd        = 3'd1;
+            PH_MAC: begin  // VLDMAC acc, W 块, v2：装载与乘加融合
+                fsm_q_push.op        = OP_VLDMAC;
                 fsm_q_push.vs1       = 3'd0;
-                fsm_q_push.vs2       = 3'd0;
-                fsm_q_push.addr_word = w_chunk_ptr;
-            end
-            PH_MAC: begin  // VMAC acc, v1, v2
-                fsm_q_push.op        = OP_VMAC;
-                fsm_q_push.vs1       = 3'd1;
                 fsm_q_push.vs2       = 3'd2;
+                fsm_q_push.addr_word = w_chunk_ptr;
             end
             PH_RED: begin  // VRED acc → y[row_cnt + g_row]
                 fsm_q_push.op        = OP_VRED;
@@ -1233,6 +1230,7 @@ module core_top #(
         if ((vec_issue && (id_is_vle || id_is_vmac || id_is_vxor)) ||
             (fsm_push && ((fsm_q_push.op == OP_VLE) ||
                           (fsm_q_push.op == OP_VMAC) ||
+                          (fsm_q_push.op == OP_VLDMAC) ||
                           (fsm_q_push.op == OP_VXOR)))) begin
             scoreboard_next[job_active ? fsm_q_push.vd : id_vd] = 1'b1;
         end
@@ -1247,6 +1245,7 @@ module core_top #(
         pending_vec_mem_next = pending_vec_mem +
             ((vec_issue && id_vec_is_mem) ? 3'd1 : 3'd0) +
             ((fsm_push && ((fsm_q_push.op == OP_VLE) ||
+                           (fsm_q_push.op == OP_VLDMAC) ||
                            (fsm_q_push.op == OP_VRED))) ? 3'd1 : 3'd0) -
             ((rob_retire && rob[0].is_mem) ? 3'd1 : 3'd0);
     end
@@ -1505,8 +1504,7 @@ module core_top #(
                                             g_row <= g_row + 2'd1;
                                         end
                                     end
-                                    PH_LOADX: gen_step <= PH_ROWLOAD;
-                                    PH_ROWLOAD: gen_step <= PH_MAC;
+                                    PH_LOADX: gen_step <= PH_MAC;
                                     PH_MAC: begin
                                         if ({1'b0, g_row} != rows_in_grp - 3'd1) begin
                                             // 同一块换下一行：权重指针 += K（当前块
@@ -1514,7 +1512,6 @@ module core_top #(
                                             g_row       <= g_row + 2'd1;
                                             w_row_ptr   <= w_row_ptr + desc_k[AW-1:0];
                                             w_chunk_ptr <= w_chunk_ptr + desc_k[AW-1:0];
-                                            gen_step    <= PH_ROWLOAD;
                                         end else if (chunk_cnt == chunks_minus1) begin
                                             // 末块末行：进组尾归约。
                                             g_row    <= 2'd0;

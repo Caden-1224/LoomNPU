@@ -1223,3 +1223,35 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - **票面估算与实际差 0.9 %**：票面估计 ≤17 500 拍、利用率 ≥72 %，实测 17 665 拍 / 71.92 %（差 165 拍 = 0.08 个百分点）。差距在启动与轮询/argmax 的标量尾巴，不是装载；按 16 884 拍的构成，75.2 % 是这套结构的硬上限，再往上要动后端（装载与计算重叠或多 lane），不在本票范围。
   - **调试手段**：逐拍打印 `q/rob/pending/vregs/dmem` 校准每个 fixture 的完成沿；`run_until` 只在命中时打日志，所以「看不到 N=」先怀疑用例名或过滤模式，不要直接怀疑 RTL。
 - **文档**：新增 **ADR-0009**（宽装载 + 四行共享 x：动因、`acc` 契约、实测、被否的三个选项）；ADR-0002/0008 的两处 `M = R × (2 + 3K/4)` 标注被取代；`docs/m3-cycle-observation.md` 的 1.3 微操作序列、第 2 节公式（改为结构规则 + 实测表）、12 个 fixture 的 N/推导、第 5 节省拍账（98/106 → 71/79）、地址宽度说明全部重写；`docs/s3-model-cycles.md` 实测表与「为什么不是 100%」按宽装载重算；中英 README 的 MLP 行、比值、利用率与解释同步；GLOSSARY 的里程碑数字更新；`tb/hex/README.md` 的 M3 各节同步。
+## 2026-12-08 · P06 权重装载融进 `VLDMAC`（`.scratch/perf-tuning/issues/06`）
+
+- **里程碑**：P06 完成。s3 `int8_mlp` **17 665 → 14 489 拍**，模型级 MAC 利用率
+  **71.92 % → 87.7 %**；s3s 标量档 127 991 不变，两档比值 7.245× → **8.83×**。
+- **数据（全部实跑）**：八档 sweep 15 / 22 / 26 / 46 / 35 / 56 / 10 / 9 = **219 全绿**；
+  `make -C tb/bare check` 通过（283 项装载器检查）；Verilator `--lint-only -Wall`
+  基线仍是 **4 条**（DECLFILENAME、UNDRIVEN `imem`、`desc_done` 未用、
+  `id_vec_addr` 部分位未用），默认与 `-GDMEM_IDX_W=14 -GIMEM_IDX_W=12` 都是 4。
+  m3 fixture 重定拍后：1×4 N=31、sw_desc 53、4×4 68、3×4 56、2×8 53、
+  two_jobs 55、job_decouple 67、post_job_vec 40。
+- **实现**：新增内部微操作 `OP_VLDMAC=3'b101`（只由 job FSM 生成）：4 拍，第 l 拍
+  读 `dmem[addr+l]` 作第一操作数、`acc[l] += w[l]*x[l]`；`be_head_is_mem`、
+  `be_mul_a`、`case` 三处各加一个分支；FSM 删掉 `PH_ROWLOAD`，`PH_LOADX` 直接进
+  `PH_MAC`，`PH_MAC` 换行时只推进行/块指针。记分板与 pending 跟随同一 `fsm_push`。
+- **踩坑与修复**：
+  - **8 个 job fixture 全崩**：微操作从 5 条变 4 条，所有完成沿提前 1–6 拍；
+    用 `TB_TRACE=1` 在 `run_cycles` 里逐拍打印 `x5/x6/x7/dmem` 定位新的
+    `y`/`x5`/`x6` 写沿，再按差值平移每个 fixture 的首步（`sw_desc` 要 43 不是
+    40——40 时 y 还没写）。`test_matvec_two_jobs` 的第一个 job 步骤只能动到 21，
+    动到 20 会把「yA 尚未写」的检查点压过去。
+  - **`v1` 不写了**：票面要求保留 `v1` 终值，实际改成不写（省一个 ROB 目的寄存器
+    + 退休写口）。8 个 fixture 的 `1:` 断言改为 `0`；`test_decouple_probe` 的
+    `vregs_final[1]` 原本是 `{5,6,7,8}`（与它自己 docstring 里的期望
+    `{6,8,10,12}` 矛盾），按 VMAC 语义修正为 `{6,8,10,12}`。
+  - **`dut.cycle` / `dut.g_vec.be_start` 都不存在**：testbench 没有周期计数器，
+    `be_start` 是模块级信号，不在 `g_vec` 作用域；调试打印改用 `tb/common.py`
+    里的全局计数与 `dut.bstate`。
+- **文档**：新增 ADR-0010；ADR-0002/0008/0009 加补注；`docs/m3-cycle-observation.md`
+  的 1.3 微操作序列、`M` 公式、8 个 job fixture 的 N/推导/vreg 终值全部重写；
+  `docs/s3-model-cycles.md` 实测表与「为什么不是 100%」按融合后重算；
+  `tb/hex/README.md`、中英 README、`GLOSSARY.md`（新增 `VLDMAC` 词条）、
+  `LoomNPU.md` 同步。

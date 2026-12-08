@@ -165,5 +165,6 @@ async def run_until(dut, done, cap):
         before = done()
         await run_cycles(dut, 1)
         if done():
+            dut._log.info(f"run_until: N={n}")
             return n, before
     raise AssertionError(f"{cap} 拍内没有到达终态")

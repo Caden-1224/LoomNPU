@@ -26,10 +26,13 @@ M2 之后的向量后端是纯指令驱动的：软件逐条发射向量指令�
 - **执行组织**：`J_FETCH` 读取 6 个描述符字，`J_GEN` 按行、按 4 元素块生成
   VLE / VMAC / VXOR 微操作，`J_FLAG` 等 queue 与 ROB 排空后写 `done=1`。
   微操作排空串行，每 6 拍发射一条，复用 M2 的队列、scoreboard、ROB 与后端。
+  （2026-12-08 更新：发射节奏被 ADR-0008 取代为背靠背每 4 拍一条；
+  取描述符、按行生成、`J_FLAG` 写 `done` 的骨架不变。）
 - **归约**：`VRED` 是内部微操作，没有 ISA 编码；它在 work 寄存器上把四个
   32bit lane 回绕相加并写一个输出字，复用 MAC 通路与 ROB，不新增独立数据通路。
 - **完成通知**：软件写 `done=0`，硬件完成后写 1，CPU 用 LW / BEQ 轮询。
   job 期间标量 LW/SW 与程序向量发射在 ID 全量钉住，标量算术/分支仍可前进。
 - **scratch 契约**：`v1/v2/v3` 会被 job 覆盖，`v0/v4–v7` 不受影响。
 - **周期模型**：`M = R × (2 + 3K/4)`，`done` 写沿
-  `F = E0 + 7 + 6M`；完整实测与边界见 `docs/m3-cycle-observation.md`。
+  `F = E0 + 7 + 6M`（ADR-0008 之后为 `F = E0 + 9 + 4M`）；完整实测与边界见
+  `docs/m3-cycle-observation.md`。

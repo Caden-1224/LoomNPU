@@ -130,7 +130,7 @@ A descriptor is six consecutive 32-bit words:
 | 4 | `R` | Row count; `R >= 1`, not necessarily divisible by four |
 | 5 | `done` | Software writes 0; hardware writes 1 on completion |
 
-`VSTART` uses custom-0 opcode `7'b0001011`, `funct3=100`, and an I-type layout with `rd=0`. The descriptor byte address is `D = rs1 + sign_extend(imm12)`. For a matvec job, the micro-operation count is `M = R × (2 + 3K/4)`; if `VSTART` issues at edge `E0`, the completion edge is `F = E0 + 7 + 6M`. `R=0` is supported as an empty-job control case.
+`VSTART` uses custom-0 opcode `7'b0001011`, `funct3=100`, and an I-type layout with `rd=0`. The descriptor byte address is `D = rs1 + sign_extend(imm12)`. For a matvec job, the micro-operation count is `M = R × (2 + 3K/4)`; if `VSTART` issues at edge `E0`, the micro-operation `k` completes at `E0 + 13 + 4k` and the completion edge is `F = E0 + 9 + 4M` (one op in flight, 4 lane cycles each). `R=0` is supported as an empty-job control case with `F = E0 + 7`.
 
 ## Measured results
 
@@ -167,7 +167,7 @@ M1b removes 14 measured pre-terminal stall bubbles relative to M1a.
 ### Decoupling
 
 - **M2 probe:** 16 cycles measured versus a 22-cycle serialized upper bound, absorbing 6 cycles of independent scalar work.
-- **M3 job-level probe:** 136 cycles for a 4×4 matvec job with eight independent scalar `ADDI`s, versus a 144-cycle serialized upper bound.
+- **M3 job-level probe:** 98 cycles for a 4×4 matvec job with eight independent scalar `ADDI`s, versus a 106-cycle serialized upper bound.
 
 ### Tier 2 — 16-element dot product (m2s vs m2)
 
@@ -185,10 +185,10 @@ Cycle-count ratio **182 / 92 ≈ 1.98×**, from fewer dynamic instructions and d
 | Capability | s3s | s3 | Evidence |
 | --- | ---: | ---: | --- |
 | Boot + `MUL` + stack + `auipc`/`jalr` | 64 cycles | 64 cycles | Word 256 above the old 256-word boundary |
-| C submits and reuses descriptors | — | 2 482 cycles | Software clears `done`, second job at word ≥300 |
-| int8 dot + matvec, 3 shapes | 370 | 384 | Results match a reference element by element |
-| int8 2-D convolution (3×4 × 2×3) | 804 | 814 | Output `[[4,3],[20,4]]`, window buffer audited |
-| Quantized MLP `784 → 16 → 10` | 127 991 | **58 257** | Logits and class match, word by word |
+| C submits and reuses descriptors | — | 1 688 cycles | Software clears `done`, second job at word ≥300 |
+| int8 dot + matvec, 3 shapes | 370 | 316 | Results match a reference element by element |
+| int8 2-D convolution (3×4 × 2×3) | 804 | 758 | Output `[[4,3],[20,4]]`, window buffer audited |
+| Quantized MLP `784 → 16 → 10` | 127 991 | **39 101** | Logits and class match, word by word |
 
 ### Model-level cycles on one fixed sample
 
@@ -197,11 +197,11 @@ One pre-registered sample (t10k index 0, label 7, pixels md5 `1081cd36…`) runs
 | Tier | Cycles | Ratio |
 | --- | ---: | ---: |
 | s3s | **127 991** | 1× |
-| s3 | **58 257** | **2.197×** |
+| s3 | **39 101** | **3.273×** |
 
-With `784×16 + 16×10 = 12 704` effective MACs, the command-stream tier's model-level MAC utilization is `12 704 / (58 257 × 1 MAC/cycle)` = **21.81 %** — over the whole window, one MAC per cycle through one lane path, no lane parallelism and no bias/padding/reduction in the numerator.
+With `784×16 + 16×10 = 12 704` effective MACs, the command-stream tier's model-level MAC utilization is `12 704 / (39 101 × 1 MAC/cycle)` = **32.49 %** — over the whole window, one MAC per cycle through one lane path, no lane parallelism and no bias/padding/reduction in the numerator.
 
-Why not 100 %: the window is bounded by micro-operation issue spacing, not MAC throughput. A 4-element chunk takes three micro-operations, and the measured issue edge is every 6 cycles; 12 704 MACs are 3 176 chunks (9 528 compute micro-ops) plus per-row `VXOR`/`VRED`, startup and polling — about 9 580 micro-ops × 6 cycles. Fixed artifact ids, quantization, word layout and reproduction commands are in the [tier-3 model cycles](docs/s3-model-cycles.md) page.
+Why not 100 %: the window is bounded by micro-operation spacing, not MAC throughput. A 4-element chunk takes three micro-operations (`VLE W`, `VLE x`, `VMAC`), and the measured cadence is one micro-op every 4 cycles (four lanes, one per cycle). 12 704 MACs are 3 176 chunks (9 528 compute micro-ops) plus per-row `VXOR`/`VRED`, startup and polling — about 9 580 micro-ops × 4 cycles. The non-MAC ops in that stream are why even a bubble-free issue stream stops well short of 100 %. Fixed artifact ids, quantization, word layout and reproduction commands are in the [tier-3 model cycles](docs/s3-model-cycles.md) page.
 
 ## Quick start
 
@@ -320,6 +320,7 @@ GLOSSARY.md               Canonical hardware and project terminology
 | [ADR-0005](docs/adr/0005-descriptor-submit-widths.md) | Descriptor submission widths |
 | [ADR-0006](docs/adr/0006-instruction-allowlist.md) | Instruction allow-list |
 | [ADR-0007](docs/adr/0007-mnist-export-and-image-loading.md) | MNIST export and image loading |
+| [ADR-0008](docs/adr/0008-pipelined-job-emission.md) | Back-to-back job micro-operation emission |
 
 ## Scope and limitations
 
@@ -328,7 +329,7 @@ GLOSSARY.md               Canonical hardware and project terminology
 - Interrupts, exceptions and CSRs are not implemented.
 - The vector extension is a compact custom encoding and is not RVV 1.0 compatible.
 - The m2s/m2 number is a cycle-count ratio for one kernel, not a frequency, power or area result.
-- M3 jobs generate micro-operations in drain-serial order, favoring deterministic cycles over intra-job overlap.
+- M3 jobs emit micro-operations back to back with exactly one op in flight; the 4-cycle lane serialization is per op, and the job still waits for each op to complete before retiring it.
 - Completion is polled through `done`; with the current coarse memory barrier, the polling load is released only after job completion.
 - Invalid `K`/`R` values do not raise traps. Job counters stay 8-bit where that is deliberate; memories and address/pointer/count fields widen with the elaboration parameters (`docs/adr/0005-descriptor-submit-widths.md`), so s3/s3s cover all 64 KiB of data memory.
 - Verilator results are cycle-accurate simulation data, not silicon measurements.

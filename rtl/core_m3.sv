@@ -265,7 +265,7 @@ module core_top #(
     // descriptor 是软件与硬件的契约边界：6 个连续字依次放输入基址、权重
     // 基址、输出基址、K、R、done。硬件只用 6 拍把它们读进寄存器，之后按
     // job FSM 自主行动；done 是完成通知，软件用 LW 轮询。
-    // 四个状态：IDLE 等提交，FETCH 逐字取描述符，GEN 排空串行生成微操作，
+    // 四个状态：IDLE 等提交，FETCH 逐字取描述符，GEN 流水生成微操作，
     // FLAG 等最后一条退休并写 done。R=0 在 FETCH 末直接进 FLAG，保持空 job
     // 的完成时序；R>=1 才进 GEN。
     localparam logic [1:0] J_IDLE  = 2'd0;
@@ -1009,9 +1009,23 @@ module core_top #(
     // （清位沿的下一拍才放行），所以同拍读旧值不构成错误。这就是解耦核里
     // 依赖链仍然串行的原因：记分板只让无冲突的指令重叠。
     assign be_head_store = (q[0].op == OP_VSE);
-    assign be_vd_val  = vregs[q[0].vd];
-    assign be_vs1_val = vregs[q[0].vs1];
-    assign be_vs2_val = vregs[q[0].vs2];
+
+    // 执行期操作数：架构值 + ROB 前递。流水发射后，生产者完成即压 ROB，
+    // 但要等退休才写 vregs；消费者下一拍启动时读到的是旧值。ROB 按序，
+    // 扫描取最年轻的匹配写（后扫到的覆盖先扫到的）即可拿到正确值。
+    // 存储条目没有结果，靠 is_store 排除。
+    function automatic [127:0] rob_forward(input [2:0] idx);
+        rob_forward = vregs[idx];
+        for (int i = 0; i < 4; i++) begin
+            if (rob[i].valid && !rob[i].is_store && (rob[i].vd == idx)) begin
+                rob_forward = rob[i].result;
+            end
+        end
+    endfunction
+
+    assign be_vd_val  = rob_forward(q[0].vd);
+    assign be_vs1_val = rob_forward(q[0].vs1);
+    assign be_vs2_val = rob_forward(q[0].vs2);
 
     // VMAC 的 32bit 乘法：操作数与结果都显式声明 32bit。结果取低 32 位是
     // ISA 语义（回绕，无饱和/无标志位），不是溢出 bug；显式 32bit 中间量
@@ -1055,8 +1069,9 @@ module core_top #(
                     work_next = 128'd0;
                 end
                 // 启动拍从 0 开始，不能读上一条 VMAC 残留的 work[31:0]。
-                // 排空串行保证 VRED 执行时 vregs[3] 已是 VMAC 退休后的架构
-                // 值，无需在发射时快照源；这是本票刻意买来的简单性。
+                // 队列按序执行保证 VRED 启动时 vregs[3] 已是最后一条 VMAC 的
+                // 完成值（VMAC 完成沿写 vreg，VRED 最早下一拍启动），无需在
+                // 发射时快照源。
                 work_next[31:0] = (bstate == B_IDLE ? 32'd0 : work[31:0]) +
                                   be_vs1_val[32 * be_lane +: 32];
             end
@@ -1118,13 +1133,14 @@ module core_top #(
         endcase
     end
 
-    // job FSM 的排空串行发射条件：只有队列与 ROB 都空才发下一条。上一条
-    // 退休沿把 rob_count 清 0，下一拍组合逻辑才看得到，所以相邻发射固定
-    // 相隔 6 拍。job_active 已钉住程序向量指令，FSM 是唯一生产者。
-    // ponytail: 每条 micro-op 等完全退休再发，job 内没有重叠；天花板是比
-    // 记分板感知的重叠生成慢。升级路径：源就绪时提前生成，并保留按序退休。
+    // job FSM 的发射条件：队列与 ROB 各留一个空位就压入下一条，不等上一条
+    // 完全退休。正确性来自「队列按序执行 + ROB 按序退休」：后端完成沿写
+    // vregs，下一条最早在下一拍启动，读到的已是新值；同拍读旧值的情形被
+    // 队列顺序排除。软件向量指令仍由记分板判据挡在发射前，job_active 期间
+    // 它们进不了队列，FSM 是唯一生产者。
+    // 稳态 4 拍/条（后端逐 lane）；剩余天花板是单执行单元本身。
     assign fsm_push = (jstate == J_GEN) &&
-                      (q_count == 3'd0) && (rob_count == 3'd0);
+                      (q_count != 3'd4) && (rob_count != 3'd4);
 
     // 完成条目：单后端按序完成，压入即 done。VSE/VRED 都是存储语义：
     // is_store=1 让退休只弹 ROB、不写 vregs；VRED 的 dmem 写已在完成沿发生。
@@ -1182,7 +1198,8 @@ module core_top #(
     end
 
     // 记分板 next：程序指令与 FSM 微操作同一规则——VLE/VMAC/VXOR 置 vd，
-    // VSE/VRED 无目的不置位；退休清位不变。排空串行保证 FSM 发射时 sb 已清，
+    // VSE/VRED 无目的不置位；退休清位不变。同一 vd 可能有多条未退休写，
+    // 提前清位无碍：job 内没人查记分板，J_FLAG 等全排空后才放行软件指令。
     // 这里仍显式记账，维持「有未退休写就有位」的不变式。
     always_comb begin
         scoreboard_next = scoreboard;

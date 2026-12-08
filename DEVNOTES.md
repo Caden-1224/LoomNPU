@@ -1179,3 +1179,25 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   - **文档漂移**：中文 README 徽章停在 207、里程碑表停在 s3 4/4 / s3s 3/3（01 票时的数字）、边界声明仍写「向量 / job 地址字段仍是 8 位页内偏移」——02 票早已随 `DMEM_IDX_W` 加宽。全部按现况修正。
   - **发布内容审计**：可发布集合（rtl/tb/docs/README/GLOSSARY）原有一处个人路径 `docs/m0-cycle-baseline.md` 里的 `/mnt/d/Desktop/LoomNPU/tb`，改成 `<仓库根目录>/tb`。`DEVNOTES.md`、`LoomNPU.md`、`AGENTS.md`、`.scratch/` 属私有工作区文件，不随发布集走，其中的人名路径与 tracker 引用是刻意的审计依据。
   - `code-review` 子代理仍因 harness 报错起不来（`Error: Cannot find module '../cache/memory-cache-store'`），改为自审：核对票面验收逐条（样本/终点口径、比值公式、MAC 与利用率拒绝口径、8 档核对、红绿证据、审计、文档/术语/规划回写）。
+
+## 2026-12-08 · 性能调优 P01：M3 job 微操作背靠背发射
+
+- **里程碑**：`.scratch/perf-tuning/issues/01-pipelined-job-emission.md` implemented。job FSM 从「等上一条微操作退休」改为「队列 + ROB 有空位就发射」，同一时刻仍只有一条在飞。
+- **重要数据（全部实跑）**：
+  - 周期模型：第 `k` 条微操作完成沿 `E0 + 13 + 4k`；有微操作时 `done` 写沿 **`F = E0 + 9 + 4M`**；空 job 仍 `F = E0 + 7`；轮询尾巴 `x5 = F+4`、`x6 = F+7`，此后逐拍一条。
+  - `make CORE=m3`：**56/56**。逐项 N（旧 → 新）：4×4 **139 → 101**、1×4 46 → 38、sw_desc 68 → 60、3×4 108 → 80、2×8 113 → 83、two_jobs 85 → 69、decouple 136 → 98、post_job 58 → 50；empty_job 13、vstart_after_vec 19、job_flush 8、job_flush_stall 9 不变。
+  - s3 模型级：`int8_mlp_vector` **58 257 → 39 101** 拍（第二样本 58 255 → 39 099）；`s3s` `int8_mlp_scalar` **127 991 不变**。比值 127 991 / 39 101 = **3.273×**；模型级 MAC 利用率 12 704 / 39 101 = **32.49 %**。
+  - s3 其它：描述符复用 **1 688**（旧 2 482）、点积 + matvec **316**（384）、卷积 **758**（814）、MNIST 两样本 39 101 / 39 099（旧 58 257 / 58 255）。
+  - 八档 clean 回归：m0 15、m1a 22、m1b 26、m2s 35、m2 46、m3 56、s3 10、s3s 9 = **219 全绿**，FAIL=0、SKIP=0；装载器 **283** 项通过。
+- **实现方法**：
+  - `rtl/core_m3.sv`：`fsm_push = (jstate == J_GEN) && (q_count != 3'd4) && (rob_count != 3'd4)`。`q_count` 到 ID 拍才减，所以这个判据天然保证队列里不会并存两条微操作。
+  - 背靠背后，下一条在 ID/EX 时上一条可能还没退休，vregs 是旧值 → 新增 `function automatic [127:0] rob_forward(input [2:0] idx)`：从 vregs 出发遍历 4 条 ROB，`valid && !is_store && vd == idx` 就取 `result`；`be_vd_val/be_vs1_val/be_vs2_val` 改走它。按序退休保证 `vd` 在 ROB 内唯一，不需要比较下标。
+  - 测试：写一次性脚本 `tb/_retime.py` 按新时间线平移 `tb/test_m3.py` 的周期断言与 docstring；`tb/common.py` 的 `run_until` 加一行 `dut._log.info(f"run_until: N={n}")`，文档数字直接读日志复现，不再靠 PASS 纳秒反推。
+  - 调试：临时 `tb/debug_m3.py` 逐拍打印 `dmem[20..23]/dmem[33]/vregs/regs` 校准完成沿（4×4 的 y0..y3 在 c29/49/69/89、done 在 c91），用完后删除。
+- **踩坑与修复**：
+  - **两拍不是六拍**：放宽发射后先算错了时间线（以为每条仍是 6 拍、只是提前压入），测试在 4×4 的「done 后 2 拍」断言上红。逐拍打印才发现完成沿是 `E+4`、下一条启动是 `E+5`——省掉的是「完成到退休」的 2 拍，不是整条流水线的 6 拍。
+  - **前递必须跳过 `VRED`**：`VRED` 的 ROB 项是写 dmem（`is_store=1`），若不跳过，`VLE` 会按 `vd` 命中它并读到一个数组下标，而不是 vreg；这是这条通路最容易埋的坑，注释里写明了。
+  - **测试尾巴差一/差二**：1×4 的最后一段 `run_cycles(1)` 不够（x6 在 38 才写），2×8 的 done 段应为 2 拍——都是「推导对上、边界差一」的典型，靠 N−1/N 夹逼断言而不是上界放行抓到。
+  - `code-review` 子代理仍因 harness 报错起不来（`Cannot find module '../cache/memory-cache-store'`），改为自审：逐条核对票面契约（只改发射门、s3s 不变、8 档全绿、夹逼不放宽）。
+- **文件哈希**（md5）：`rtl/core_m3.sv` `0a30466db3b4db11590e2b9e445cdc13`、`tb/common.py` `b2ba5ef7cfc4fee651000c81a76fde91`、`tb/test_m3.py` `e3e31aaf1dbfc0495d46ec98704e89fe`、`docs/m3-cycle-observation.md` `d0cfa308e408390ccd29823089316a9a`、`docs/s3-model-cycles.md` `b3559b6e46d5ce4207e9fd5b69ed5375`、`docs/adr/0002-command-stream-execution.md` `57c5e38a7bbca3acbeeb2327186e9511`、`docs/adr/0008-pipelined-job-emission.md` `eb00f19059343560b459f0efad5222e5`、`README.md` `b5ee8b99eb4958dfe778eb4b703c9545`、`README.zh-CN.md` `7303667c52fa40e36b39d5dc1862e72a`、`GLOSSARY.md` `02e1a821e0031bced9a4c7ff130f1104`、`LoomNPU.md` `9535f77dd20fbe7e84facba603287d83`。
+- **文档**：新增 **ADR-0008**（背靠背发射：空位判据、单条在飞、ROB 前递、被否的深流水/多 lane 选项）；ADR-0002 的两处「6 拍/条」标注被取代；`docs/m3-cycle-observation.md` 公式与 8 个 fixture 的 N/推导全部重写；`docs/s3-model-cycles.md`、中英 README、GLOSSARY、`LoomNPU.md` 的数字与「为什么不是 100%」段落同步（4 拍/条，非 MAC 微操作仍占窗口）。

@@ -1293,3 +1293,40 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   重算并补 ADR-0009/0010/0011 索引；`GLOSSARY.md` 改利用率定义、新增「四 lane 并行」、
   更新 `VLDMAC` 与档位三里程碑；`LoomNPU.md` 的 `[C]/[D]` 同步；`tb/hex/README.md`
   的 M3 各节 N 与推导同步。
+## 2026-12-09 · P08 x 装载折进 `VLDMAC`（`.scratch/perf-tuning/issues/08`）
+
+- **里程碑**：P08 完成。s3 `int8_mlp` **4 805 → 4 009 拍**（第二张留出样本 4 007），
+  s3s 标量档 **127 991 不变**，两档比值 26.64× → **31.93×**；绝对吞吐
+  **3.17 MAC/拍**，四 lane 口径利用率 **79.2 %**（分母 `拍数 × 4`，口径未变）。
+- **数据（全部实跑）**：八档 sweep 15 / 22 / 26 / 46 / 35 / 56 / 10 / 9 = **219 全绿**，
+  FAIL=0 / SKIP=0；`make -C tb/bare check` 通过；lint 仍 **4 条**基线（默认参数与
+  `-GDMEM_IDX_W=14 -GIMEM_IDX_W=12 -GEXT_ISA=1` 都是 4）。m3 重定拍：
+  `matvec_1x4` 21、`sw_desc` 43、`4x4` 33、`3x4` 29、`2x8` 27、`two_jobs` 35、
+  `job_decouple` 30、`post_job_vec` 30；程序级向量 fixture 的 N 全部不变。
+- **实现**：`vec_q_t` 加 `x_word`（`AW` 位，仅 `VLDMAC` 使用）；`VLDMAC` 一拍读
+  `dmem[w_word+0..3]` 与 `dmem[x_word+0..3]` 两条地址，`acc[l] += w[l]*x[l]`；
+  job FSM 删 `PH_LOADX`，相位变成 `PH_ZERO/PH_MAC/PH_RED`，块与块之间直接回
+  `PH_MAC`；`fsm_q_push` 在 `PH_MAC` 同时给 `addr_word = w_chunk_ptr`、
+  `x_word = x_chunk_ptr`。job 不再生成 `VLE`，`v2` 与 `v1` 一起退出 scratch 契约。
+- **踩坑与修复**：
+  - **`v2` 期望值散落在 8 个 job 用例里**：先统一改 0 再重定拍；`test_mac_loop`
+    与 `test_decouple_probe` 的 `v1`/`v2` 是程序 `VLE` 写的，不能动。
+  - **检查点比微操作晚一拍**：4×4 的首个检查点从 18 改 17（c18 时 `v3..v6` 与 y0
+    已经同时落盘）；3×4 的 16→15（c16 时 `v5` 已结算）；2×8 的 17→15（两块各少
+    一条 `VLE`，提前 2 拍）；`job_decouple` 的 `+6` 段改 `+5`。
+  - **调试脚手架**：`tb/common.py::run_cycles` 临时加 `TB_TRACE` 逐拍打印
+    `dmem[0..63]` 变化与 `x5..x7`，全部重定拍后删除（`git diff tb/common.py` 为空）。
+  - **变异必须验证会咬**：把 `VLDMAC` 的 x 地址改成 w 地址（`x_word` → `addr_word`）
+    → `test_matvec_4x4` 报 `v4=0x0000004000000031000000002400000019, want
+    0x00000020000000150000000c00000005`；还原后 `rtl/core_m3.sv` md5 回到
+    `8d6baea3eecebefa751b29289c828097` 并复跑通过。
+- **文档**：新增 **ADR-0012**（第二条读地址；被否：x 缓冲寄存器、只加宽权重口、
+  多微操作在飞、预取下一块）；ADR-0009/0010/0011 加「后续」注记；
+  `docs/m3-cycle-observation.md` 的 1.3 微操作序列、第 2 节 M 公式
+  （`M = Σ_g (K/4 × R_g + R_g)`）、8 个 fixture 的 N/推导/vreg 终值、第 5 节；
+  `docs/s3-model-cycles.md` 改 4 009 拍 / 31.93× / 3.17 MAC/拍 / 79.2 %；
+  中英 README 的数字与「为什么不是 100 %」重算并补 ADR-0012 索引；`GLOSSARY.md`
+  的 `VLDMAC` 词条与档位三里程碑；`LoomNPU.md`；`tb/hex/README.md` 的 M3 各节。
+- **关键文件 md5**：`rtl/core_m3.sv 8d6baea3eecebefa751b29289c828097`、
+  `tb/test_m3.py 13724263f18f3a07afdb84358676311c`、
+  `docs/adr/0012-fold-x-load-into-vldmac.md 44ebcf02fa72e1821fac1177d41f0247`。

@@ -18,7 +18,7 @@
 //              ROB（深度 4，按序退休）→ vregs
 //
 //   VSTART → job FSM（J_FETCH → J_GEN[行/块循环] → J_FLAG）→ dmem[done]=1
-//               │ 每行 VXOR，块间 VLE/VLE/VMAC，行尾 VRED；指针全用 +=
+//               │ 每行 VXOR，每块每行一条 VLDMAC（同拍读 x/w），行尾 VRED
 //               └─ 复用 M2 的队列、后端、ROB 与 dmem 写口，不另建数据通路
 //
 //   记分板（8bit，每 vreg 一位）：发射置位、退休清位；命中的向量指令在 ID 停。
@@ -220,13 +220,15 @@ module core_top #(
         logic [2:0] op;        // 向量队列操作码；指令来自 funct3，VRED 仅内部使用
         logic [2:0] vd;        // 目的向量寄存器号（低 3 位；VSE 无目的）
         logic [2:0] vs1;       // 第一源（VMAC/VXOR 使用）
-        logic [2:0] vs2;       // 第二源；VSE 的存储数据源
+        logic [2:0] vs2;       // 第二源；VSE 的存储数据源；VMAC/VXOR 使用
         logic [AW-1:0] addr_word; // dmem 字索引，与存储同宽（票 02 加宽）
+        logic [AW-1:0] x_word;    // VLDMAC 的第二条读地址（08 票：x 块）
     } vec_q_t;
 
     // ROB 条目：valid/done 区分「已压入」与「可退休」；result 是 128bit
     // 向量结果；is_store 标记 VSE/VRED（存储退休不写 vregs、不清记分板）；
-    // is_mem 标记访存类向量指令（VLE/VSE/VRED），退休沿用它递减 pending。
+    // is_mem 标记访存类向量指令（VLE/VSE/VRED/VLDMAC），退休沿用它递减
+    // pending——VLDMAC 自己读 dmem，必须和标量访存保持程序序。
     typedef struct packed {
         logic         valid;
         logic         done;
@@ -288,10 +290,11 @@ module core_top #(
     logic [2:0]  gen_step;  // 生成阶段，见 PH_* 局部参数
     // 05 票：四行一组共享一次 x 装载。组内四行各自持有一个 acc（v3..v6），
     // 块循环在外、行循环在内，同一块的 x 只装一次。
-    localparam logic [2:0] PH_ZERO  = 3'd0,  // 组首逐行 VXOR 清零 acc
-                           PH_LOADX = 3'd1,  // VLE v2, x 块（四行共用）
-                           PH_MAC   = 3'd2,  // VLDMAC acc, W 块, v2
-                           PH_RED   = 3'd3;  // 组尾逐行 VRED 写 y
+    // 08 票把 x 装载折进 VLDMAC：后端一拍读 x 与 w 两条地址，不再单独发 VLE。
+    // 少一条微操作，块循环就只剩「四行 VLDMAC」这一段。
+    localparam logic [2:0] PH_ZERO = 3'd0,  // 组首逐行 VXOR 清零 acc
+                           PH_MAC  = 3'd1,  // 每行,每块：VLDMAC acc, x 块, w 块
+                           PH_RED  = 3'd2;  // 组尾逐行 VRED 写 y
     logic [1:0]  g_row;      // 组内行号 0..3
     // 行主序下 W[r][0] 的地址可递推为 w_base + r*K；只做 +=K，不建乘法器。
     // row_cnt 是组首行号（0/4/8/…），同时是 y 的行偏移；w_grp_ptr 是组首行的
@@ -1075,10 +1078,11 @@ module core_top #(
                 end
             end
             OP_VLDMAC: begin
-                // 一行权重直接作为第一操作数：4 个读口同拍取 w[0..3]。
+                // 一行权重（addr_word）与一个 x 块（x_word）同拍读：两条地址、
+                // 各 4 字。x 不再经 v2 中转，省掉每条块一条 VLE。
                 for (int l = 0; l < 4; l++) begin
                     prod = dmem[q[0].addr_word + AW'(l)] *
-                           be_vs2_val[32 * l +: 32];
+                           dmem[q[0].x_word + AW'(l)];
                     work_next[32 * l +: 32] = be_vd_val[32 * l +: 32] + prod;
                 end
             end
@@ -1105,33 +1109,29 @@ module core_top #(
         id_q_push.vs2       = (id_is_vse || id_is_vmac || id_is_vxor) ?
                               id_vs2 : 3'd0;
         id_q_push.addr_word = id_vec_word;
+        id_q_push.x_word    = '0;  // 程序向量指令没有第二条读地址
     end
 
-    // 05 票的生成顺序：四行一组，块在外、行在内。
+    // 08 票的生成顺序：四行一组，块在外、行在内。
     //   组首：每行一条 VXOR 清零自己的 acc（acc 编号 = 3 + 行号）；
-    //   每块：VLE v2 装 x（组内四行复用）→ 每行 VLE v1 装权重块 + VMAC；
+    //   每块：每行一条 VLDMAC——同拍读 x 块与 w 块，乘进本行 acc；
     //   组尾：每行 VRED 把 acc 归约成 32bit 写 y[row_cnt + 行号]。
-    // 相比 01 票的「每块装一次 x」，x 装载从 4 次降到 1 次，这是利用率从
-    // ~44% 再推到 ~72% 的来源（VLE 本身在 05 票里已压到 1 拍）。
+    // 05 票还需要一条 VLE 把 x 装进 v2（单读口时只能二选一），08 票让
+    // VLDMAC 直接读两条地址后，这条 VLE 与 v2 的 scratch 角色一起消失。
     always_comb begin
         fsm_q_push.op        = OP_VXOR;
         fsm_q_push.vd        = 3'd3 + {1'b0, g_row};
         fsm_q_push.vs1       = 3'd3 + {1'b0, g_row};
         fsm_q_push.vs2       = 3'd3 + {1'b0, g_row};
         fsm_q_push.addr_word = '0;
+        fsm_q_push.x_word    = '0;
         case (gen_step)
-            PH_LOADX: begin  // VLE v2, x 块
-                fsm_q_push.op        = OP_VLE;
-                fsm_q_push.vd        = 3'd2;
-                fsm_q_push.vs1       = 3'd0;
-                fsm_q_push.vs2       = 3'd0;
-                fsm_q_push.addr_word = x_chunk_ptr;
-            end
-            PH_MAC: begin  // VLDMAC acc, W 块, v2：装载与乘加融合
+            PH_MAC: begin  // VLDMAC acc, x 块, w 块：两条地址同拍读
                 fsm_q_push.op        = OP_VLDMAC;
                 fsm_q_push.vs1       = 3'd0;
-                fsm_q_push.vs2       = 3'd2;
+                fsm_q_push.vs2       = 3'd0;
                 fsm_q_push.addr_word = w_chunk_ptr;
+                fsm_q_push.x_word    = x_chunk_ptr;
             end
             PH_RED: begin  // VRED acc → y[row_cnt + g_row]
                 fsm_q_push.op        = OP_VRED;
@@ -1486,12 +1486,11 @@ module core_top #(
                                         // 组首：逐行 VXOR 清零，行号满则进块循环。
                                         if ({1'b0, g_row} == rows_in_grp - 3'd1) begin
                                             g_row       <= 2'd0;
-                                            gen_step    <= PH_LOADX;
+                                            gen_step    <= PH_MAC;
                                         end else begin
                                             g_row <= g_row + 2'd1;
                                         end
                                     end
-                                    PH_LOADX: gen_step <= PH_MAC;
                                     PH_MAC: begin
                                         if ({1'b0, g_row} != rows_in_grp - 3'd1) begin
                                             // 同一块换下一行：权重指针 += K（当前块
@@ -1512,7 +1511,7 @@ module core_top #(
                                                            ((chunk_cnt + AW'(1)) << 2);
                                             x_chunk_ptr <= desc_in_w +
                                                            ((chunk_cnt + AW'(1)) << 2);
-                                            gen_step    <= PH_LOADX;
+                                            gen_step    <= PH_MAC;
                                         end
                                     end
                                     PH_RED: begin

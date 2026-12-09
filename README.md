@@ -188,7 +188,7 @@ Cycle-count ratio **182 / 92 ≈ 1.98×**, from fewer dynamic instructions and d
 | C submits and reuses descriptors | — | 1 688 cycles | Software clears `done`, second job at word ≥300 |
 | int8 dot + matvec, 3 shapes | 370 | 316 | Results match a reference element by element |
 | int8 2-D convolution (3×4 × 2×3) | 804 | 758 | Output `[[4,3],[20,4]]`, window buffer audited |
-| Quantized MLP `784 → 16 → 10` | 127 991 | **4 805** | Logits and class match, word by word |
+| Quantized MLP `784 → 16 → 10` | 127 991 | **4 009** | Logits and class match, word by word |
 
 ### Model-level cycles on one fixed sample
 
@@ -197,11 +197,11 @@ One pre-registered sample (t10k index 0, label 7, pixels md5 `1081cd36…`) runs
 | Tier | Cycles | Ratio | Absolute throughput |
 | --- | ---: | ---: | ---: |
 | s3s | **127 991** | 1× | 0.10 MAC/cycle |
-| s3 | **4 805** | **26.64×** | **2.64 MAC/cycle** |
+| s3 | **4 009** | **31.93×** | **3.17 MAC/cycle** |
 
-With `784×16 + 16×10 = 12 704` effective MACs, the command-stream tier reaches `12 704 / 4 805` = **2.64 MAC/cycle**. The model-level utilization is `12 704 / (4 805 × 4 lanes)` = **66.1 %**: after [ADR-0011](docs/adr/0011-four-lane-parallel.md) the backend executes all four lanes in one cycle, so the denominator is cycles × lanes rather than one MAC per cycle. Older 71.92 % / 87.7 % figures were measured under the one-lane-per-cycle denominator and are kept only as history.
+With `784×16 + 16×10 = 12 704` effective MACs, the command-stream tier reaches `12 704 / 4 009` = **3.17 MAC/cycle**. The model-level utilization is `12 704 / (4 009 × 4 lanes)` = **79.2 %**: after [ADR-0011](docs/adr/0011-four-lane-parallel.md) the backend executes all four lanes in one cycle, so the denominator is cycles × lanes rather than one MAC per cycle. Older 71.92 % / 87.7 % / 66.1 % figures were measured under earlier micro-op compositions and are kept only as history.
 
-Why not 100 %: the window mixes MAC cycles with everything else. A `VLDMAC` is one cycle for four MACs (3 176 of them = 3 176 cycles), but there are also 796 x loads, 26 `VXOR`, 26 `VRED` (52 cycles) and about 781 cycles of startup, submit and polling: `3 176 / 4 805` = 66.1 %. Removing x loads and reductions as well would cap the window near `12 704 / (4 × (3 176 + 781)) ≈ 80.3 %`. Fixed artifact ids, quantization, word layout and reproduction commands are in the [tier-3 model cycles](docs/s3-model-cycles.md) page.
+Why not 100 %: the window mixes MAC cycles with everything else. A `VLDMAC` is one cycle for four MACs (3 176 of them = 3 176 cycles) and reads both the x block and the weight row in that same cycle, so no separate load cycles remain; 26 `VXOR` + 26 `VRED` cost 52 cycles and startup, submit and polling cost about 781 more: `3 176 / 4 009` = 79.2 %. The remaining headroom is almost entirely fixed per-job overhead: `12 704 / (4 × (3 176 + 781)) ≈ 80.3 %` is the cap if reductions were free. Fixed artifact ids, quantization, word layout and reproduction commands are in the [tier-3 model cycles](docs/s3-model-cycles.md) page.
 
 ## Quick start
 
@@ -324,6 +324,7 @@ GLOSSARY.md               Canonical hardware and project terminology
 | [ADR-0009](docs/adr/0009-wide-load-shared-x.md) | Wide vector load and shared x |
 | [ADR-0010](docs/adr/0010-fold-weight-load-into-mac.md) | Fold weight load into MAC |
 | [ADR-0011](docs/adr/0011-four-lane-parallel.md) | Four-lane parallel execution and the utilization metric |
+| [ADR-0012](docs/adr/0012-fold-x-load-into-vldmac.md) | Fold the x load into `VLDMAC` |
 
 ## Scope and limitations
 

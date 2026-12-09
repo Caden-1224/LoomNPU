@@ -36,7 +36,9 @@ LoomNPU is an educational but rigorously verified hardware/software stack built 
 
 > **M0 single-cycle core → M1 five-stage pipeline → M2 decoupled vector backend → M3 command-stream execution → tier 2 parameterized comparison → tier 3 bare-metal software stack**
 
-The microarchitecture draws on the dispatch/execute separation and queue-based decoupling of the open-source [Google Coral NPU](https://github.com/google-coral/coralnpu). The command-stream design follows descriptor and job-submission patterns used by ARM Ethos-U and NVIDIA NVDLA.
+The scalar front end and the dispatch/execute separation follow the open-source [Google Coral NPU](https://github.com/google-coral/coralnpu) (Apache-2.0): decoded vector instructions enter a small instruction queue, are tracked by a scoreboard, and retire in order through a reorder buffer (ROB). LoomNPU keeps that **organization** and deliberately stops there — no out-of-order reservation stations, no matrix engine, no RVV compatibility, and a custom four-lane encoding instead. The descriptor-driven job stream is shaped after ARM Ethos-U and NVIDIA NVDLA, not Coral.
+
+**Why “NPU”?** Only the interface is: a six-word descriptor, `VSTART`, hardware job generation and a `done` write-back. The datapath is not an Ethos-U-class device — four lanes, no DMA engine, no on-chip SRAM hierarchy, no multi-core. Read every number below as a teaching-scale accelerator measured in Verilator cycles.
 
 Everything here is measured, not estimated: each milestone ships exact-cycle assertions, an architecture-state comparison against a host golden, waveform-inspected stall/flush/retire behavior, and a public document with reproduction commands. Numbers in this README come from real Verilator runs; the version of record is in the per-topic documents and `DEVNOTES.md`.
 
@@ -335,7 +337,7 @@ GLOSSARY.md               Canonical hardware and project terminology
 - The m2s/m2 number is a cycle-count ratio for one kernel, not a frequency, power or area result.
 - M3 jobs emit micro-operations back to back with exactly one op in flight; the 4-cycle lane serialization is per op, and the job still waits for each op to complete before retiring it.
 - Completion is polled through `done`; with the current coarse memory barrier, the polling load is released only after job completion.
-- Invalid `K`/`R` values do not raise traps. Job counters stay 8-bit where that is deliberate; memories and address/pointer/count fields widen with the elaboration parameters (`docs/adr/0005-descriptor-submit-widths.md`), so s3/s3s cover all 64 KiB of data memory.
+- Invalid `K`/`R` values do not raise traps. Memories and every job address/pointer/count field widen with the elaboration parameters (`docs/adr/0005-descriptor-submit-widths.md`), so s3/s3s cover all 64 KiB of data memory.
 - Verilator results are cycle-accurate simulation data, not silicon measurements.
 - The repository does not yet include a `LICENSE` file. Confirm permission with the author before redistribution beyond applicable legal exceptions.
 
@@ -347,6 +349,6 @@ M0–M3, tier 2 and the tier-3 bare-metal stack are complete. Remaining ideas:
 
 ## References
 
-- **Primary architectural reference:** [Google Coral NPU](https://github.com/google-coral/coralnpu), Apache-2.0 — dispatch/execute separation, instruction queue, scoreboard, ROB, configuration-oriented organization.
+- **Primary architectural reference:** [Google Coral NPU](https://github.com/google-coral/coralnpu), Apache-2.0 — scalar front end, command/uop queue, dispatch–execute separation, scoreboard and in-order ROB. The borrowing stops at the organization: the datapath (wide load, fused `VLDMAC`, four-lane parallel MAC) and the descriptor job stream are this project's own or Ethos-U/NVDLA-shaped.
 - **Command-stream references:** ARM Ethos-U and NVIDIA NVDLA — descriptor submission and autonomous job execution.
 - **Driver study reference:** Rockchip RKNPU — NPU job submission and driver organization.

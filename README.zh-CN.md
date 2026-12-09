@@ -36,7 +36,9 @@ LoomNPU 是一个边做边学、但验证从严的软硬件栈，按五个可独
 
 > **M0 单周期核 → M1 五级流水线 → M2 解耦向量后端 → M3 命令流执行 → 档位二 参数化对比 → 档位三 裸机软件栈**
 
-微架构借鉴开源 [Google Coral NPU](https://github.com/google-coral/coralnpu) 的发射 / 执行分离与队列解耦组织；命令流设计采用 ARM Ethos-U 与 NVIDIA NVDLA 的描述符和 job 提交模式。
+标量前端与「发射 / 执行分离」借鉴开源 [Google Coral NPU](https://github.com/google-coral/coralnpu)（Apache-2.0）：解码后的向量指令进入一个小指令队列，由 scoreboard 追踪依赖，经 ROB 按序退休。LoomNPU 只保留这层**组织**——没有乱序保留站、没有矩阵引擎、不兼容 RVV，向量编码是自定义的四 lane 格式；描述符驱动的 job 流参考的是 ARM Ethos-U 与 NVIDIA NVDLA，不是 Coral。
+
+**为什么叫「NPU」？** 只有接口是：六字描述符、`VSTART`、硬件自主生成 job、`done` 写回。数据通路并不是 Ethos-U 那一级的器件——四 lane、无 DMA 引擎、无片上 SRAM 层级、无多核。下面的每个数字都请当作教学规模加速器在 Verilator 里跑出的周期数。
 
 这里的每个数字都是实测，不是估算：每个里程碑都带精确周期断言、与宿主 golden 的架构状态逐字对拍、用波形核对的停顿 / 冲刷 / 退休行为，以及一份写明复现命令的公开文档。README 中的数字来自真实 Verilator 运行，长期记录在专题文档与 `DEVNOTES.md` 里。
 
@@ -335,7 +337,7 @@ GLOSSARY.md               硬件与项目术语表
 - m2s/m2 的数字是单个 kernel 的周期数比，不是频率、功耗或面积结论。
 - M3 job 背靠背发射微操作，同一时刻只有一条在飞；4 拍是单条微操作的 lane 串行代价，job 仍要等每条完成才退休。
 - 完成通知走 `done` 轮询；当前粗粒度内存屏障会让轮询 load 等 job 完成才放行。
-- 非法 `K`/`R` 不触发 trap。job 计数器在必要时保持 8 位；存储器与地址 / 指针 / 计数字段随 elaboration 参数加宽（`docs/adr/0005-descriptor-submit-widths.md`），因此 s3/s3s 覆盖全部 64 KiB 数据存储。
+- 非法 `K`/`R` 不触发 trap。存储器与所有 job 地址 / 指针 / 计数字段都随 elaboration 参数加宽（`docs/adr/0005-descriptor-submit-widths.md`），因此 s3/s3s 覆盖全部 64 KiB 数据存储。
 - Verilator 结果是周期精确的仿真数据，不是硅片测量。
 - 仓库暂无 `LICENSE` 文件；再分发前请与作者确认授权。
 
@@ -347,6 +349,6 @@ M0–M3、档位二与档位三裸机软件栈均已完成。剩余想法：
 
 ## 参考
 
-- **主要架构参考**：[Google Coral NPU](https://github.com/google-coral/coralnpu)，Apache-2.0——发射 / 执行分离、指令队列、scoreboard、ROB 与面向配置的组织方式。
+- **主要架构参考**：[Google Coral NPU](https://github.com/google-coral/coralnpu)，Apache-2.0——标量前端、命令 / uop 队列、发射–执行分离、scoreboard 与按序 ROB。借鉴止于组织：数据通路（宽装载、融合 `VLDMAC`、四 lane 并行 MAC）与本项目的描述符 job 流是自研或 Ethos-U/NVDLA 形态。
 - **命令流参考**：ARM Ethos-U 与 NVIDIA NVDLA——描述符提交与硬件自主执行 job。
 - **驱动研究参考**：Rockchip RKNPU——真实 NPU 的 job 提交与驱动组织。

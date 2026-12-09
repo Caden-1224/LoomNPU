@@ -188,20 +188,20 @@ Cycle-count ratio **182 / 92 ≈ 1.98×**, from fewer dynamic instructions and d
 | C submits and reuses descriptors | — | 1 688 cycles | Software clears `done`, second job at word ≥300 |
 | int8 dot + matvec, 3 shapes | 370 | 316 | Results match a reference element by element |
 | int8 2-D convolution (3×4 × 2×3) | 804 | 758 | Output `[[4,3],[20,4]]`, window buffer audited |
-| Quantized MLP `784 → 16 → 10` | 127 991 | **14 489** | Logits and class match, word by word |
+| Quantized MLP `784 → 16 → 10` | 127 991 | **4 805** | Logits and class match, word by word |
 
 ### Model-level cycles on one fixed sample
 
 One pre-registered sample (t10k index 0, label 7, pixels md5 `1081cd36…`) runs the full model on both tiers. The window starts at the first rising edge after reset and ends at the first edge where the result and the application's `done` word are both in place — startup, both matvec layers, submit/poll and write-back, but no host loading. `run_until` returns `(N, snapshot at N−1)`; tests assert the condition is false at `N−1`, true at `N`, and unchanged 20 cycles later.
 
-| Tier | Cycles | Ratio |
-| --- | ---: | ---: |
-| s3s | **127 991** | 1× |
-| s3 | **14 489** | **8.83×** |
+| Tier | Cycles | Ratio | Absolute throughput |
+| --- | ---: | ---: | ---: |
+| s3s | **127 991** | 1× | 0.10 MAC/cycle |
+| s3 | **4 805** | **26.64×** | **2.64 MAC/cycle** |
 
-With `784×16 + 16×10 = 12 704` effective MACs, the command-stream tier's model-level MAC utilization is `12 704 / (14 489 × 1 MAC/cycle)` = **87.7 %** — over the whole window, one MAC per cycle through one lane path, no lane parallelism and no bias/padding/reduction in the numerator. Wide `VLE` (one instruction, four words, one cycle), a shared x load per four-row group, and folding the per-row weight load into `VLDMAC` are what moved this from 32.49 %; what remains is x loading, zeroing and reduction.
+With `784×16 + 16×10 = 12 704` effective MACs, the command-stream tier reaches `12 704 / 4 805` = **2.64 MAC/cycle**. The model-level utilization is `12 704 / (4 805 × 4 lanes)` = **66.1 %**: after [ADR-0011](docs/adr/0011-four-lane-parallel.md) the backend executes all four lanes in one cycle, so the denominator is cycles × lanes rather than one MAC per cycle. Older 71.92 % / 87.7 % figures were measured under the one-lane-per-cycle denominator and are kept only as history.
 
-Why not 100 %: the window is bounded by non-MAC micro-operations, not MAC throughput. `VLDMAC` takes 4 cycles (the l-th cycle reads the l-th weight and accumulates lane l), `VLE x` takes 1, `VRED`/`VXOR` take 4 each; the 12 704 MACs are 3 176 `VLDMAC` ops (12 704 cycles) plus 796 x loads, 26 `VXOR` and 26 `VRED` (208 cycles) and about 781 cycles of startup, submit and polling. That caps the window at `12 704 / 13 708 ≈ 92.7 %` before startup, and measures at 87.7 %. Fixed artifact ids, quantization, word layout and reproduction commands are in the [tier-3 model cycles](docs/s3-model-cycles.md) page.
+Why not 100 %: the window mixes MAC cycles with everything else. A `VLDMAC` is one cycle for four MACs (3 176 of them = 3 176 cycles), but there are also 796 x loads, 26 `VXOR`, 26 `VRED` (52 cycles) and about 781 cycles of startup, submit and polling: `3 176 / 4 805` = 66.1 %. Removing x loads and reductions as well would cap the window near `12 704 / (4 × (3 176 + 781)) ≈ 80.3 %`. Fixed artifact ids, quantization, word layout and reproduction commands are in the [tier-3 model cycles](docs/s3-model-cycles.md) page.
 
 ## Quick start
 
@@ -321,6 +321,9 @@ GLOSSARY.md               Canonical hardware and project terminology
 | [ADR-0006](docs/adr/0006-instruction-allowlist.md) | Instruction allow-list |
 | [ADR-0007](docs/adr/0007-mnist-export-and-image-loading.md) | MNIST export and image loading |
 | [ADR-0008](docs/adr/0008-pipelined-job-emission.md) | Back-to-back job micro-operation emission |
+| [ADR-0009](docs/adr/0009-wide-load-shared-x.md) | Wide vector load and shared x |
+| [ADR-0010](docs/adr/0010-fold-weight-load-into-mac.md) | Fold weight load into MAC |
+| [ADR-0011](docs/adr/0011-four-lane-parallel.md) | Four-lane parallel execution and the utilization metric |
 
 ## Scope and limitations
 

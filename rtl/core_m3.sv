@@ -13,7 +13,7 @@
 //                   ▼
 //              指令队列（深度 4，FIFO；条目传编号与地址，不传数据）
 //                   ▼
-//              向量后端（单执行单元，逐 lane 4 拍）↔ dmem
+//              向量后端（单执行单元，四 lane 同拍；仅 VSE 逐 lane）↔ dmem
 //                   ▼
 //              ROB（深度 4，按序退休）→ vregs
 //
@@ -212,8 +212,8 @@ module core_top #(
     localparam logic [2:0] OP_VMAC = 3'd2;
     localparam logic [2:0] OP_VXOR = 3'd3;
     localparam logic [2:0] OP_VRED = 3'd4;
-    // 06 票：装载+乘加融合，只由 job FSM 生成（没有 ISA 编码）。4 拍里每拍
-    // 读一个字、直接乘进 acc 的对应 lane，权重不再单独占一拍装载。
+    // 06 票：装载+乘加融合，只由 job FSM 生成（没有 ISA 编码）。07 票四 lane
+    // 并行后它一拍读 4 个权重字、直接乘进 acc 的 4 个 lane。
     localparam logic [2:0] OP_VLDMAC = 3'd5;
 
     typedef struct packed {
@@ -256,8 +256,8 @@ module core_top #(
     // M3 / 多执行单元扩展的结构预留。升级路径：后端乱序完成时，「队头
     // done 才退休」的条件不变，ROB 才真正承担重排；M2 不需要也不实现。
 
-    // 后端 FSM：IDLE 无工作、RUN 正在逐 lane 执行队头。lane_cnt 是「本拍
-    // 处理第几个 lane」，work 是 128bit 累积寄存器（每拍填一个 32bit 槽）。
+    // 后端 FSM：IDLE 无工作；RUN 只在 VSE 时出现（写口一拍一个字）。
+    // lane_cnt 是「本拍处理第几个 lane」，work 是 128bit 结果寄存器。
     localparam logic B_IDLE = 1'b0;
     localparam logic B_RUN  = 1'b1;
     logic bstate;
@@ -724,8 +724,8 @@ module core_top #(
     // 这三条组合结果同时被 g_vec（组合）与 g_vec_seq（时序）读，声明必须留在
     // 模块级：generate 块内声明的信号对兄弟块不可见。
     logic        rob_retire;   // ROB 队头 done：退休沿
-    logic        be_start;     // IDLE 且队头可启动：本拍组合执行 lane 0
-    logic        be_wide_load; // VLE：启动拍一次搬 4 字（05 票），完成沿同拍
+    logic        be_start;     // IDLE 且队头可启动：本拍组合执行全部 lane
+    logic        be_serial;    // 只有 VSE 还是逐 lane（写口一拍一个字，07 票）
     logic        fsm_push;     // 命令流本拍想压一条指令进队列
 
     // 向量→dmem 的耦合写口。原先 VSE 逐 lane 写 / VRED 完成沿写 / job done
@@ -945,14 +945,14 @@ module core_top #(
     assign vec_issue = id_is_vec && !id_stall && !ex_taken;
     assign vstart_issue = id_is_vstart && !id_stall && !ex_taken;
 
-    // ---- M2 向量后端：逐 lane 执行 + 队列/ROB 的下一状态 ------------------
-    // 后端是一个两态 FSM：
-    //   B_IDLE：队列非空 → 本拍组合执行 lane 0，沿上进入 RUN；
-    //   B_RUN ：本拍组合执行 lane = lane_cnt（1/2/3），沿上推进计数；
-    //           lane_cnt==3 的沿同时做三件事：结果（work_next，含 lane 3）
-    //           压入 ROB、队列弹出、回到 IDLE。
-    // lane 的数据动作按 op 区分：VLE 读 dmem 进 work；VSE 把 vregs 源 lane
-    // 写进 dmem；VMAC 做一次 32bit 乘累加；VXOR 做一次 32bit 异或（04 票）。
+    // ---- M3 向量后端：四 lane 同拍执行 + 队列/ROB 的下一状态 --------------
+    // 07 票把后端从「逐 lane、每条 4 拍」改成「四 lane 同拍、单拍完成」。
+    // 两态 FSM 只剩 VSE 用：
+    //   B_IDLE：队列非空 → 本拍组合执行（单拍指令同拍完成，VSE 只写 lane 0）；
+    //   B_RUN ：VSE 的 lane 1..3，lane_cnt==3 的沿完成（弹队列 + 压 ROB）。
+    // 单拍指令的数据动作全在 work_next 的 case 里一次算 4 个 lane：
+    // VLE 读 4 字；VLDMAC 读一行权重并 4 路乘累加；VMAC 4 路乘累加；
+    // VXOR 128bit 异或；VRED 4 输入加法树。VSE 写 dmem 仍是逐 lane（写口不变）。
     // VSE 的 dmem 写与标量 SW 的 MEM 写同款（时序写），并进同一个 always_ff
     // 写口（互斥由下方 barrier 保证，见时序块注释）。VMAC/VXOR 不访存，
     // 不进 pending 计数、不受后端 barrier 门约束。
@@ -961,29 +961,28 @@ module core_top #(
     // 一起算：先按弹出前移，再在尾部追加压入，时序块整体非阻塞赋值。
     // 不要拆成两个 always_ff 驱动同一数组——同一沿的读改写会丢条目。
     //
-    // ponytail: 单执行单元 + 逐 lane（4 拍/条）是刻意简化：时间形状在波形
-    // 里可读、周期可手推。升级路径是多 lane 并行（4 个 dmem 读口 / 拆分
-    // work 寄存器）或多执行单元，M2 不做。
+    // ponytail: 单执行单元是刻意简化：时间形状在波形里可读、周期可手推。
+    // 四 lane 并行（07 票）用行为级多读口实现，流片需拆 bank；再往上是
+    // 多执行单元/超标量，不在教学范围内。
 
     logic        be_complete;  // 后端完成拍：该拍末沿弹队列 + 压 ROB
     logic        be_active;    // 本拍后端在动（启动拍或 RUN 拍）
     logic        be_head_store;
     logic [1:0]  be_lane;
     logic [AW-1:0] be_word;
-    logic [31:0] be_lane_rdata;
     logic [127:0] be_vd_val, be_vs1_val, be_vs2_val;
-    logic [31:0] be_mul_a, be_mul_b, be_mul_prod;
     vec_q_t      id_q_push;
     vec_q_t      fsm_q_push;
     rob_t        be_rob_push;
 
     // 完成沿有两种：
-    //   - 装载（VLE）：启动拍读满 4 字即完成，同一沿弹队列 + 压 ROB；
-    //   - 其余（VSE/VMAC/VXOR/VRED）：lane 3 结束的沿才完成。
-    // 弹出跟完成走而不是跟启动走：计算类指令启动拍之后条目还得留着给
-    // lane 1..3 读地址。
-    assign be_wide_load = (q[0].op == OP_VLE);
-    assign be_complete = (be_start && be_wide_load) ||
+    //   - 单拍指令（VLE/VMAC/VLDMAC/VXOR/VRED）：启动拍即完成，同一沿弹队列
+    //     + 压 ROB；
+    //   - VSE：写口一拍一个字，lane 3 结束的沿才完成。
+    // 弹出跟完成走而不是跟启动走：VSE 启动拍之后条目还得留着给 lane 1..3
+    // 读地址。
+    assign be_serial = (q[0].op == OP_VSE);
+    assign be_complete = (be_start && !be_serial) ||
                          ((bstate == B_RUN) && (lane_cnt == 2'd3));
 
     // 退休条件：ROB 非空且队头 done。rob_count 门是必需的——rob 数组本身
@@ -1018,12 +1017,12 @@ module core_top #(
     assign be_start  = (bstate == B_IDLE) && (q_count != 3'd0) && be_gate_open;
     assign be_active = (bstate == B_RUN) || be_start;
 
-    // 本拍处理哪个 lane：IDLE 的启动拍固定 lane 0，RUN 拍是 lane_cnt。
+    // 本拍处理哪个 lane：只剩 VSE 用（IDLE 启动拍固定 lane 0，RUN 拍是
+    // lane_cnt）；单拍指令在 work_next 里一次算 4 个 lane，不经过这里。
     assign be_lane = (bstate == B_IDLE) ? 2'd0 : lane_cnt;
     // 字索引加法：addr_word 与 dmem 索引同宽（AW），lane 显式零扩展到同宽。
     // 结果回绕仍存在，但只在基址 + 3 越过 dmem 末端时发生（软件越界）。
     assign be_word = q[0].addr_word + {{(AW-2){1'b0}}, be_lane};
-    assign be_lane_rdata = dmem[be_word];
 
     // 向量源操作数：执行时读 vregs（不在发射时快照）。正确性由「队列按序 +
     // ROB 按序退休 + 发射时记分板查源」保证——源 vreg 若有未退休写，发射
@@ -1052,59 +1051,47 @@ module core_top #(
     assign be_vs1_val = rob_forward(q[0].vs1);
     assign be_vs2_val = rob_forward(q[0].vs2);
 
-    // VMAC 的 32bit 乘法：操作数与结果都显式声明 32bit。结果取低 32 位是
-    // ISA 语义（回绕，无饱和/无标志位），不是溢出 bug；显式 32bit 中间量
-    // 让 SV 的宽度扩展规则没有发挥空间。
-    // ponytail: 每 lane 一拍一次乘加、结果截到 32bit；升级路径是 int8 打包
-    // 乘加或多 lane 并行（M3/档位二），M2 不做。
-    assign be_mul_a = (q[0].op == OP_VLDMAC) ?
-                      be_lane_rdata : be_vs1_val[32 * be_lane +: 32];
-    assign be_mul_b = be_vs2_val[32 * be_lane +: 32];
-    assign be_mul_prod = be_mul_a * be_mul_b;
-
+    // 四 lane 同拍的执行：所有非 VSE 指令在这里一次算出完整 128bit 结果。
+    // 乘加用显式 32bit 中间量锁定宽度——结果取低 32 位是 ISA 语义（回绕，
+    // 无饱和/无标志位），不是溢出 bug。
+    //
+    // ponytail: dmem 仍是单个行为级数组，「一拍读 4 字」只是仿真/lint 写法；
+    // 真要流片得拆 4 个 bank（或加宽成 128bit 再按字选），标量访存要跨 bank
+    // 选择。这里选行为级多口换最小改动面。
     always_comb begin
-        // 在旧值上覆盖本拍 lane 的 32bit 槽位；lane 3 完成时这个 work_next
-        // 就是完整的 128bit 结果。压 ROB 必须用它，不能用在沿上才更新的
-        // 旧 work——那会差最后一个 lane（本设计最容易差一拍的地方）。
+        logic [31:0] prod;
+        prod = 32'd0;
         work_next = work;
         case (q[0].op)
-            // 装载一次搬 4 个连续字：dmem 索引加 1/2/3 只在本拍组合路径上，
-            // 结果整体写进 work_next（宽装载不经过 lane 循环）。
-            OP_VLE: work_next = {dmem[be_word + AW'(3)], dmem[be_word + AW'(2)],
-                                 dmem[be_word + AW'(1)], be_lane_rdata};
-            OP_VMAC, OP_VLDMAC: begin
-                // 启动拍（IDLE，lane 0）的累加器初值是旧 vd（整个 128bit，
-                // 不能只初始化 lane 0，其余 lane 会残留上一次执行的 work）；
-                // 之后各 lane 的初值是本指令已累加好的 work 槽位。
-                if (bstate == B_IDLE) begin
-                    work_next = be_vd_val;
+            // 装载一次搬 4 个连续字（07 票：单拍完成）。
+            OP_VLE: work_next = {dmem[q[0].addr_word + AW'(3)],
+                                 dmem[q[0].addr_word + AW'(2)],
+                                 dmem[q[0].addr_word + AW'(1)],
+                                 dmem[q[0].addr_word]};
+            OP_VMAC: begin
+                for (int l = 0; l < 4; l++) begin
+                    prod = be_vs1_val[32 * l +: 32] * be_vs2_val[32 * l +: 32];
+                    work_next[32 * l +: 32] = be_vd_val[32 * l +: 32] + prod;
                 end
-                work_next[32 * be_lane +: 32] =
-                    (bstate == B_IDLE ? be_vd_val[32 * be_lane +: 32]
-                                      : work[32 * be_lane +: 32]) + be_mul_prod;
             end
-            OP_VXOR: begin
-                // 4 个 lane 全部覆写，不需要初值（清零惯用法 vd=vd^vd）。
-                // 源 vd 在发射时已被记分板保证无未退休写。
-                work_next[32 * be_lane +: 32] =
-                    be_vs1_val[32 * be_lane +: 32] ^
-                    be_vs2_val[32 * be_lane +: 32];
+            OP_VLDMAC: begin
+                // 一行权重直接作为第一操作数：4 个读口同拍取 w[0..3]。
+                for (int l = 0; l < 4; l++) begin
+                    prod = dmem[q[0].addr_word + AW'(l)] *
+                           be_vs2_val[32 * l +: 32];
+                    work_next[32 * l +: 32] = be_vd_val[32 * l +: 32] + prod;
+                end
             end
+            // 4 个 lane 全部覆写，不需要初值（清零惯用法 vd=vd^vd）。
+            OP_VXOR: work_next = be_vs1_val ^ be_vs2_val;
             OP_VRED: begin
-                // VMAC 得到的是逐 lane 部分积，不是点积。VRED 用 work 的
-                // lane0 槽做 32bit 累加器：启动拍清 0 再加 lane0，之后每拍
-                // 加一个 lane。整 128bit 初值必须清掉，不能沿用上一条 work。
-                if (bstate == B_IDLE) begin
-                    work_next = 128'd0;
-                end
-                // 启动拍从 0 开始，不能读上一条 VMAC 残留的 work[31:0]。
-                // 队列按序执行保证 VRED 启动时 vregs[3] 已是最后一条 VMAC 的
-                // 完成值（VMAC 完成沿写 vreg，VRED 最早下一拍启动），无需在
-                // 发射时快照源。
-                work_next[31:0] = (bstate == B_IDLE ? 32'd0 : work[31:0]) +
-                                  be_vs1_val[32 * be_lane +: 32];
+                // 逐 lane 部分积 → 32bit 和：4 输入加法树，一拍完成。
+                // 只有 lane0 槽有意义（vec_vred_we 只写 work_next[31:0]）。
+                work_next = 128'd0;
+                work_next[31:0] = be_vs1_val[31:0] + be_vs1_val[63:32] +
+                                  be_vs1_val[95:64] + be_vs1_val[127:96];
             end
-            default: work_next[32 * be_lane +: 32] = be_lane_rdata;
+            default: ;  // VSE：结果不写 vreg，写 dmem 走下面的时序路径
         endcase
     end
 
@@ -1161,8 +1148,8 @@ module core_top #(
     // 完全退休。正确性来自「队列按序执行 + ROB 按序退休」：后端完成沿写
     // vregs，下一条最早在下一拍启动，读到的已是新值；同拍读旧值的情形被
     // 队列顺序排除。软件向量指令仍由记分板判据挡在发射前，job_active 期间
-    // 它们进不了队列，FSM 是唯一生产者。稳态每条微操作 1 拍（VLE，05 票）
-    // 或 4 拍（计算类，逐 lane）；剩余天花板是 lane 串行本身。
+    // 它们进不了队列，FSM 是唯一生产者。四 lane 并行后单拍指令都是 1 拍，
+    // 只有 VSE 仍 4 拍；瓶颈回到「一条指令在飞」与 dmem 读带宽。
     assign fsm_push = (jstate == J_GEN) &&
                       (q_count != 3'd4) && (rob_count != 3'd4);
 
@@ -1560,13 +1547,10 @@ module core_top #(
                     endcase
                 end
 
-                // 后端 FSM：IDLE 启动 lane 0（结果在 work_next 里，沿上锁存）；
-                // RUN 推进 lane；lane 3 完成的沿回 IDLE。压 ROB 与弹队列在上述
-                // next 阵列里已于同一沿完成，这里只负责状态与 work 累积。
+                // 后端 FSM：只剩 VSE 需要逐 lane。单拍指令在启动沿即完成，
+                // work_next 已由 ROB 压入带走，不进 RUN。
                 if (bstate == B_IDLE) begin
-                    // 宽装载在启动沿即完成：work_next 已由 ROB 压入带走，
-                    // 不必锁存，也不进 RUN。
-                    if (be_start && !be_wide_load) begin
+                    if (be_start && be_serial) begin
                         work     <= work_next;
                         lane_cnt <= 2'd1;
                         bstate   <= B_RUN;

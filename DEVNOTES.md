@@ -1255,3 +1255,41 @@ M3 闭环后，经用户确认「先档位二再档位三」，本次 /to-spec +
   `docs/s3-model-cycles.md` 实测表与「为什么不是 100%」按融合后重算；
   `tb/hex/README.md`、中英 README、`GLOSSARY.md`（新增 `VLDMAC` 词条）、
   `LoomNPU.md` 同步。
+## 2026-12-09 · P07 四 lane 并行后端（`.scratch/perf-tuning/issues/07`）
+
+- **里程碑**：P07 完成。s3 `int8_mlp` **14 489 → 4 805 拍**（第二张留出样本 4 803），
+  s3s 标量档 **127 991 不变**，两档比值 8.83× → **26.64×**；绝对吞吐 **2.64 MAC/拍**，
+  四 lane 口径利用率 **66.1 %**（分母 `拍数 × 4`，见 ADR-0011）。
+- **数据（全部实跑）**：八档 sweep 15 / 22 / 26 / 46 / 35 / 56 / 10 / 9 = **219 全绿**，
+  FAIL=0 / SKIP=0；`make -C tb/bare check` 通过（`PASS 全部装载器用例通过`）。
+  lint 基线仍 **4 条**（DECLFILENAME、UNDRIVEN `imem`、`desc_done` 未用、
+  `id_vec_addr` 部分位未用），默认参数与 `-GDMEM_IDX_W=14 -GIMEM_IDX_W=12` 都是 4。
+  m3 重定拍：1×4 N=22、sw_desc 44、4×4 34、3×4 30、2×8 29、two_jobs 37、
+  job_decouple 31、post_job_vec 31；程序级 vmac_single 14、source_order 17、
+  vxor_zero 12、raw_chain 15、mac_loop 39。
+- **实现**：`work_next` 一拍内对四个 lane 各算一份（`VMAC`/`VLDMAC` 每 lane 组合乘加，
+  `VLDMAC` 同拍读 `dmem[addr+0..3]`；`VLE` 拼 4 字；`VXOR` 整 128bit 异或；`VRED`
+  一拍加法树）。`be_complete = (be_start && !be_serial) || (B_RUN && lane_cnt==3)`，
+  `be_serial = (q[0].op == OP_VSE)`；`be_lane`/`be_word` 只留给 VSE。`prod` 必须先
+  初始化再在循环里赋值，否则 Verilator 报 `%Warning-LATCH`。
+- **踩坑与修复**：
+  - **5 个程序级向量用例 + 4 个 job 用例全红**：lane 窗口从 4 拍变 1 拍，所有完成沿
+    整体前移。写一次性 `tb/test_trace.py` 逐拍打印 `x5..x9/dmem/v1..v6`（`v2` 一开始
+    忘了打印，导致误判「c12 的 v2 应是 0」），按实测沿重写检查点。
+  - **vregs 检查点要看「哪一拍才写」**：`matvec_1x4` 的 `v2`（x）在 c12 已由宽 `VLE`
+    写入、`v3` 在 c13；`matvec_3x4` 的 `v5` 在 c17 才结算；`post_job_vec` 的 job
+    累加器在 c13 才写。把这些检查点从「全 0」改成「已写/未写」分拍断言。
+  - **`VSE` 不动**：写口每拍只写一个字，VSE 仍 4 拍，所以 `barrier_lw_after_vse`
+    （N=14）、`vse_basic` 等用例的 N 完全不变——这也证明确实只改了计算通路。
+  - **`test_mac_loop` 需要重推时间线**：VXOR/VMAC 都 1 拍后，两轮循环的发射间隔缩短，
+    dmem[16..19] 写沿 c28..c31、x6..x9 写回 c36..c39，N=39。
+  - **变异必须验证会咬**：把 `VLDMAC` 权重地址从 `addr+l` 改成恒 `addr`（四 lane 读
+    同一权重）→ `test_matvec_4x4` 报 `dmem[20]=0x0000000a, want 0x0000001e`；还原后
+    `rtl/core_m3.sv` md5 回到 `db29bffb129e755de019fba68ac2e621` 并复跑通过。
+- **文档**：新增 **ADR-0011**（四 lane 执行 + 指标口径重定；被否：保留旧分母、
+  只报绝对吞吐、VSE 并行、乱序后端）；ADR-0010 加「后续」注记；`docs/m3-cycle-observation.md`
+  的 1.3/第 2 节/12 个 fixture/第 5 节/回归表全部按 1 拍重写；`docs/s3-model-cycles.md`
+  改 4 805 拍 / 26.64× / 2.64 MAC/拍 / 66.1 %；中英 README 的数字与「为什么不是 100 %」
+  重算并补 ADR-0009/0010/0011 索引；`GLOSSARY.md` 改利用率定义、新增「四 lane 并行」、
+  更新 `VLDMAC` 与档位三里程碑；`LoomNPU.md` 的 `[C]/[D]` 同步；`tb/hex/README.md`
+  的 M3 各节 N 与推导同步。
